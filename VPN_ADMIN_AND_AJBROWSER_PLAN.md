@@ -1,0 +1,511 @@
+# VPN Admin Controls + AJBrowser VPN — Full Plan
+
+**Created:** 2026-12-04
+**Status:** Planning only — no code written yet.
+**Repos involved:** `D:\react\vpn` (this repo: VPN backend + frontend) and `D:\react\AJBrowser` (the WPF/WebView2 browser).
+
+This document records everything discussed: how a VPN can work inside AJBrowser, how proxies work, the current state of the
+VPN application and servers, the problems found, the corrected advice, and the full build plan.
+
+> ⚠️ **Secrets rule for this file:** never paste a WireGuard `PrivateKey`, SSH private key, `.env` value or webhook secret
+> here. Public keys and public IPs are fine.
+
+---
+
+## Table of contents
+
+1. [Goal](#1-goal)
+2. [Background: proxy vs VPN vs extension](#2-background-proxy-vs-vpn-vs-extension)
+3. [How a VPN fits into AJBrowser](#3-how-a-vpn-fits-into-ajbrowser)
+4. [Current state of the VPN application](#4-current-state-of-the-vpn-application)
+5. [Current state of the servers](#5-current-state-of-the-servers)
+6. [Problems found](#6-problems-found)
+7. [Corrected advice (what NOT to do by hand)](#7-corrected-advice-what-not-to-do-by-hand)
+8. [Design: automatic vs buttons](#8-design-automatic-vs-buttons)
+9. [Build plan (phases)](#9-build-plan-phases)
+10. [Extra admin actions (backlog)](#10-extra-admin-actions-backlog)
+11. [AJBrowser side plan](#11-ajbrowser-side-plan)
+12. [Open questions](#12-open-questions)
+13. [Reference: commands](#13-reference-commands)
+14. [Reference: files](#14-reference-files)
+15. [Reference: external links](#15-reference-external-links)
+
+---
+
+## 1. Goal
+
+1. Give AJBrowser a **built-in VPN** that only covers browser traffic (not the whole PC), using the existing WireGuard
+   VPS regions.
+2. Control the WireGuard servers **from the VPN web application** (buttons + automation) instead of SSH commands.
+3. Let AJBrowser **sign in to the VPN backend** and get its own WireGuard config (a "Browser" device) automatically.
+
+---
+
+## 2. Background: proxy vs VPN vs extension
+
+### How a proxy works
+
+```
+No proxy:    AJBrowser ─────────────────────────────► example.com   (site sees YOUR IP)
+With proxy:  AJBrowser ───► Proxy server (Canada) ───► example.com   (site sees the PROXY's IP)
+```
+
+| Type | How it works | What the proxy can see |
+|---|---|---|
+| HTTP proxy | For `https://` the browser sends `CONNECT example.com:443`; the proxy opens a raw tunnel and TLS runs end to end through it | Site name only for HTTPS; everything for plain `http://` |
+| HTTPS proxy | Same, but the browser→proxy link is also encrypted | Same; ISP can't see which sites |
+| SOCKS5 | Generic TCP relay, one level below HTTP; Chromium also does DNS lookups through it | Site name / IP |
+
+### Proxy vs VPN
+
+- A **VPN** (WireGuard/OpenVPN) creates a virtual network adapter at the OS level, so **every app** goes through an
+  encrypted tunnel. Needs a driver + admin rights.
+- A **proxy** is per-app: only apps configured to use it go through it.
+- Browser "VPNs" (e.g. Opera's built-in VPN) are actually proxies.
+
+### Why not an extension
+
+VPN extensions are just proxy controllers using `chrome.proxy` + `webRequest` auth. WebView2 supports only part of the
+Chrome extension APIs, and `chrome.proxy` is very likely **not** among them (not verified — can be tested with the
+"load extension" button in AJBrowser's Debug Diagnostics window). They also lock you into a vendor's account.
+**Decision: no extension; use a proxy built into AJBrowser.**
+
+---
+
+## 3. How a VPN fits into AJBrowser
+
+### Options considered (with an existing WireGuard VPS)
+
+| Option | How | Verdict |
+|---|---|---|
+| **A. Activate the WireGuard app** | Config has `AllowedIPs = 0.0.0.0/0, ::/0`, so the whole PC goes through the VPS | Works now, no code, but not a browser feature and affects the whole PC |
+| **B. wireproxy inside AJBrowser** | `wireproxy` speaks WireGuard in user space (no driver/admin) and exposes a local SOCKS5 proxy; AJBrowser points WebView2 at it | ✅ **Chosen.** Browser-only, encrypted, no external app needed |
+| C. SOCKS server on VPS + split tunnel | Dante/3proxy on VPS bound to `10.80.2.1`; WireGuard app with `AllowedIPs = 10.80.2.0/24`; browser uses `socks5://10.80.2.1:1080` | Works but needs the WireGuard app running; two things to manage |
+| D. Plain public proxy (Squid with password) | No WireGuard at all | ❌ Weaker: PC→proxy link not encrypted like WireGuard |
+| Free public proxy lists | — | ❌ Never: often run to snoop/inject |
+
+### Option B data flow
+
+```
+AJBrowser ──socks5──► 127.0.0.1:25344 (wireproxy) ══WireGuard══► VPS (Canada) ──► internet
+          (local only)                         (encrypted tunnel)
+```
+
+- The local SOCKS5 needs no login (it only listens on 127.0.0.1); WireGuard keys provide the security. This also avoids
+  Chromium's limitation that **SOCKS5 with username/password is not supported**.
+- wireproxy binary goes in `%LOCALAPPDATA%\AJBrowser\Tools\` (same pattern as FFmpeg).
+- ⚠️ **The browser must use its own WireGuard peer** (e.g. `10.80.2.3`). One key pair = one peer; running the same
+  config in the WireGuard app and wireproxy at the same time makes them fight. This is why the VPN app needs
+  **multiple devices per user per region** (Phase 1).
+
+---
+
+## 4. Current state of the VPN application
+
+### Architecture
+
+```
+vpn-front (React/Vite)  ──►  vpn-back (Node/Express + Prisma + MySQL + Socket.IO)  ──SSH as "vpnctl"──►  VPS regions
+                                                                                    sudo /usr/local/bin/vpnctl-wg.sh
+                                                                                         dump | add-peer | remove-peer
+```
+
+### How it works today
+
+- **Add region (admin):** `POST /api/setup/run-automation` (admin only) SSHes in with an uploaded key / `.ppk` /
+  password and runs `vpn-back/src/scripts/remote-install.sh`, which: installs WireGuard, creates the `vpnctl` user with
+  the backend's SSH public key, creates `vpnctl-wg.sh`, writes `wg0.conf` (no peers), enables `wg-quick@wg0`, opens UFW,
+  installs `wg-monitor` + `wg-expiry` services. Region is then registered via `POST /api/setup/register-region`.
+- **Get config (user):** `POST /api/config` → generates keys (`wg genkey` in the container) → `vpnctl-wg.sh dump` →
+  picks free IP (`lib/ipAlloc.js`, `.2`–`.254`) → `vpnctl-wg.sh add-peer <pub> <ip>/32` → saves in `vpn_configs` →
+  returns `myvpn-<regionId>.conf`. (The user's PC file `myvpn-canada-vpn` came from here.)
+- **Timer:** `wg-monitor.sh` (every 15 s) posts the first handshake to `/api/webhook/handshake`; `wg-expiry.sh`
+  (every 60 s) asks `/api/webhook/check-expiry`, removes expired peers with `wg set … remove`, reports to
+  `/api/webhook/expired`. Socket.IO pushes updates to the dashboard.
+- **Routes mounted** (`vpn-back/src/index.js`): `/api/auth`, `/api/regions`, `/api/config`, `/api/webhook`,
+  `/api/setup`, `/api/admin/regions` (admin).
+
+### Database (`vpn-back/prisma/schema.prisma`)
+
+- `User` (email, username, password, role `user|admin`, plan `free|paid`)
+- `Region` (id, name, host, endpoint, **serverPublicKey**, baseIp, dns, isActive)
+- `VpnConfig` (userId, regionId, publicKey, **privateKey (plain text)**, ip, firstHandshakeAt, expiresAt, isActive,
+  customDuration, adBlockEnabled) with **`@@unique([userId, regionId])`** → only one config per user per region.
+
+### Deployment (Docker Compose)
+
+- `docker-compose.yml` is in the **repo root** (not inside `vpn-back`); `vpn-back/Dockerfile` exists
+  (`node:20-alpine` + `wireguard-tools` + `openssh-client`).
+- Services: `mysql` (container `vpn-mysql`, `restart: unless-stopped`, volume `mysql_data`) and `vpn-back`
+  (port `5060`, `.env` from `vpn-back/.env`, SSH key `./vpnctl_ed25519` mounted read-only at
+  `/run/secrets/vpnctl_ed25519`).
+- `docker-entrypoint.sh` copies the key to `/root/.ssh` and runs `npx prisma db push --skip-generate` on every start
+  (schema changes apply automatically on deploy).
+- On the server the container is `vpn-vpn-back-1` → Compose project folder is named `vpn`. Find it with:
+  `docker inspect vpn-vpn-back-1 --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}'`
+  (notes say `/home/ubuntu/vpn`, but the user logs in as `root`, so verify).
+- Deploy: `git pull && docker compose build vpn-back && docker compose up -d && docker logs vpn-vpn-back-1 -f`.
+
+---
+
+## 5. Current state of the servers
+
+There are **two different servers**:
+
+| Server | Role | Details |
+|---|---|---|
+| `srv991231` (non-AWS VPS) | Runs the **VPN backend** + MySQL (Docker), also Link Cloud (`link-cloud-api`, `link-cloud-worker`, `link-cloud-redis`) and `seedr-server-aria2` | Shows "System restart required" |
+| AWS EC2 `ip-172-31-11-37`, public `15.156.81.55` (Canada) | **WireGuard region** | `wg0`, `10.80.2.1/24`, port `51820/udp`, outbound iface `ens5` |
+
+### WireGuard VPS findings (2026-12-04)
+
+- `wg-quick@wg0` active since 2026-10-16.
+- One peer: the user's PC, `10.80.2.2/32`; ~34 GiB sent / 1.46 GiB received.
+- `/etc/wireguard/` contains `server.key`, `server.pub`, `wg0.conf` (all from 2026-10-16).
+- `wg0.conf` has **no `[Peer]` sections** ("Peers will be added dynamically via vpnctl-wg.sh").
+- `wg0` MTU is **8921** (wg-quick derived it from AWS jumbo-frame MTU 9001).
+- `PROJECT_SUMMARY.md` lists older region IPs (`ca-toronto` = `35.183.23.201`); those are outdated.
+
+### Regions registered in the admin panel (checked 2026-12-04 at `https://vpn.abuwebdev.in/admin/regions`)
+
+| ID | Name | Host IP | Base IP | Status | Notes |
+|---|---|---|---|---|---|
+| `canada-vpn` | canada-vpn | `15.156.81.55` | `10.80.2` | Active | AWS (ca-central-1); this is the VPS inspected above |
+| `us-central1-b` | us-central1-b | `34.132.253.165` | `11.10.0` | Active | Looks like Google Cloud (zone name); ⚠️ base IP is public address space, see P14 |
+
+The admin panel is served at **`vpn.abuwebdev.in`** (older docs mention `vpn.engageswap.in`).
+
+### User's PC
+
+- WireGuard for Windows with tunnel `myvpn-canada-vpn`: Address `10.80.2.2/32`, DNS `1.1.1.1`,
+  Peer endpoint `15.156.81.55:51820`, AllowedIPs `0.0.0.0/0, ::/0`, keepalive 25.
+
+---
+
+## 6. Problems found
+
+| # | Severity | Problem | Fix (phase) |
+|---|---|---|---|
+| P1 | 🔴 | **Server private key of the Canada VPS was pasted in chat** → treat as leaked (allows impersonating the server / MITM; does not decrypt past traffic thanks to WireGuard's forward secrecy) | Rotate through the app (Phase 5) |
+| P2 | 🔴 | **Peers are lost on reboot**: `add-peer` uses `wg set` (in memory only); a VPS reboot or `wg-quick` restart drops every user | Automatic resync from MySQL (Phase 2) |
+| P3 | 🔴 | **`vpn-back` has no `restart:` policy** in `docker-compose.yml` → after a reboot of `srv991231` the backend stays down | Add `restart: unless-stopped` (Phase 1) |
+| P4 | 🟠 | **One config per user per region** (`@@unique([userId, regionId])`) → a Browser config would replace the PC config | Devices (Phase 1) |
+| P5 | 🟠 | **MTU 8921** on `wg0` | MTU 1420 live + in `wg0.conf` + client configs + `remote-install.sh` (Phase 3) |
+| P6 | 🟠 | App can't rotate the server key; `regions.serverPublicKey` must stay in sync | Rotate-key action (Phase 5) |
+| P7 | 🟠 | Re-running `remote-install.sh` rewrites `wg0.conf` and restarts WireGuard (drops peers) → not usable as an "upgrade" | Separate upgrade script (Phase 3) |
+| P8 | 🟡 | `ssh.js` uses `hostVerifier: () => true` (accepts any server) | Pin host keys (backlog) |
+| P9 | 🟡 | WireGuard client private keys stored in plain text in MySQL | Encrypt at rest (backlog) |
+| P10 | 🟡 | `mysql` image is unpinned (`mysql` = latest) → a pull could jump major versions | Pin e.g. `mysql:8.4` (Phase 1) |
+| P11 | 🟡 | AWS egress is billed (~$0.09/GB beyond 100 GB/month free); 34 GiB already used by one peer | Data usage page (backlog) |
+| P12 | 🟡 | If `15.156.81.55` is not an Elastic IP, it changes on stop/start | Check / attach Elastic IP; "edit endpoint" action |
+| P13 | ℹ️ | `vpnctl_ed25519` (private SSH key) is in the repo folder | Correctly git-ignored — keep it that way |
+| P14 | 🟡 | Region `us-central1-b` uses base IP `11.10.0` — `11.0.0.0/8` is **public** address space (not private like `10.x`). Real sites in `11.10.0.0/24` become unreachable for its users | Move the region to a `10.x` subnet (requires re-issuing its configs); add validation in the region form/`remote-install.sh` to only allow `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` |
+
+---
+
+## 7. Corrected advice (what NOT to do by hand)
+
+Earlier in the discussion, before the VPN app was examined, manual SSH steps were suggested. **Do not run these by hand:**
+
+- ❌ **Appending the PC peer to `wg0.conf`.** MySQL is the source of truth; a peer in `wg0.conf` would come back on every
+  restart even after `wg-expiry` removed it, breaking the timer. → Use automatic resync (Phase 2) instead.
+- ❌ **Rotating the server key manually.** `regions.serverPublicKey` in MySQL would be wrong, so every new config would
+  be broken. → Use the app's rotate-key action (Phase 5).
+- ❌ **Re-running `remote-install.sh` on an existing region** (it rewrites `wg0.conf` and restarts WireGuard).
+
+Until Phase 2 ships: **avoid rebooting the Canada VPS** or restarting `wg-quick@wg0`. If it happens, the user's peer
+must be re-added (`sudo /usr/local/bin/vpnctl-wg.sh add-peer <pc-public-key> 10.80.2.2/32`).
+
+Until Phase 1 ships: after rebooting `srv991231`, run `docker compose up -d` in the project folder.
+
+---
+
+## 8. Design: automatic vs buttons
+
+Principle: anything that protects users must be **automatic**; buttons are for decisions and manual fallbacks.
+
+### Automatic (no button)
+
+| What | How |
+|---|---|
+| Re-add peers after VPS reboot | A systemd oneshot on the VPS (after `wg-quick@wg0`) posts "region booted" to the backend with the webhook secret; backend re-adds all active peers from MySQL |
+| MTU 1420 | Part of the config template and install/upgrade scripts |
+| Server health check | Backend checks each region every few minutes (SSH reachable, `wg0` up); status dot on region card |
+
+### Admin buttons (`vpn-front/src/pages/admin/RegionsDashboard.jsx`, per region)
+
+| Button | Does | Safety |
+|---|---|---|
+| **Peers** | Table: user, device, IP, last handshake, data used, endpoint; **Remove** per peer | Read-only except Remove |
+| **Resync peers** | Manual fallback for the automatic resync | Safe any time |
+| **Upgrade server** | Pushes latest `vpnctl-wg.sh` + services, fixes MTU; uses the admin `ubuntu` SSH login / `.ppk` once | Live log output |
+| **Rotate server key** | New key without disconnecting anyone; DB updated; users told to re-download | ⚠️ Type region name to confirm |
+| **Disable / Enable** | Already exists (`isActive`) | — |
+
+### User dashboard (`vpn-front/src/pages/Dashboard.jsx`) → devices
+
+```
+Canada (Toronto)        ● online
+  💻 PC        10.80.2.2   last seen 2 min ago    [Download] [QR] [Delete]
+  🌐 Browser   10.80.2.3   last seen —            [Download] [QR] [Delete]
+  [+ Add device]
+```
+
+- Timer and plan limits apply **per device** (e.g. free = 1 device per region).
+- "⚠️ Config outdated — download again" banner when the server key changed.
+
+---
+
+## 9. Build plan (phases)
+
+### Phase 1 — Database devices + deployment fixes
+
+- [ ] Add `deviceName` (and `clientType`: `wireguard-app | ajbrowser`) to `VpnConfig`.
+- [ ] Change unique key to `@@unique([userId, regionId, deviceName])`; existing rows get `deviceName = "Default"`.
+  - Note: `prisma db push` runs on container start — check it can apply the unique-key change without data loss;
+    prepare a SQL migration if not.
+- [ ] Add `configVersion` / `serverKeyVersion` to detect outdated configs (used in Phase 5).
+- [ ] `POST /api/config` takes `deviceName`; `GET /my-configs` and `DELETE` work per device.
+- [ ] Per-plan device limits (`FREE_MAX_REGIONS` stays; add `FREE_MAX_DEVICES_PER_REGION`).
+- [ ] `docker-compose.yml`: `restart: unless-stopped` on `vpn-back`; pin `mysql` version.
+
+### Phase 2 — Peer resync (automatic + button)
+
+- [ ] Backend service `resyncRegion(regionId)`: read active `VpnConfig` rows → `dump` → `add-peer` missing ones,
+  `remove-peer` peers not in DB (or only report them, configurable).
+- [ ] `POST /api/webhook/region-boot` (secret-protected) → triggers `resyncRegion`.
+- [ ] VPS: `wg-resync.service` (oneshot, `After=wg-quick@wg0.service`) calling that webhook.
+- [ ] `POST /api/admin/regions/:id/resync` + **Resync peers** button.
+
+### Phase 3 — New control script + Upgrade server
+
+- [ ] New `vpnctl-wg.sh` commands: `dump`, `add-peer`, `remove-peer` (existing) + `set-mtu`, `rotate-key`, `status`
+  (iface up, MTU, uptime, reboot-required, CPU/RAM/disk).
+- [ ] New `upgrade.sh` (idempotent, never rewrites peers or restarts WireGuard): replace `vpnctl-wg.sh`, install
+  `wg-resync.service`, update monitor/expiry scripts, set MTU 1420 live (`ip link set mtu 1420 dev wg0`) and add
+  `MTU = 1420` to `wg0.conf`.
+- [ ] `POST /api/admin/regions/:id/upgrade` (uses admin SSH creds, like run-automation; streams logs via Socket.IO)
+  + **Upgrade server** button.
+- [ ] `remote-install.sh`: MTU 1420 + new script + resync service for new regions.
+- [ ] Client config template (`generateConfigFile` in `routes/config.js`): add `MTU = 1420`.
+- [ ] Run the upgrade on the Canada VPS.
+
+### Phase 4 — Admin peers page
+
+- [ ] `GET /api/admin/regions/:id/peers`: `dump` joined with `VpnConfig` + `User` (user, device, IP, handshake,
+  rx/tx, endpoint, in-DB / orphan).
+- [ ] Remove / kick peer actions.
+- [ ] **Peers** button + table in `RegionsDashboard.jsx`.
+
+### Phase 5 — Rotate server key
+
+- [ ] `vpnctl-wg.sh rotate-key`: `wg genkey` → write `server.key`/`server.pub` → `wg set wg0 private-key
+  /etc/wireguard/server.key` (live, no restart) → update `PrivateKey` line in `wg0.conf` → print new public key.
+- [ ] `POST /api/admin/regions/:id/rotate-key`: run it, save `serverPublicKey`, bump key version, notify users via
+  Socket.IO.
+- [ ] Button with type-to-confirm.
+- [ ] **Rotate the leaked Canada key** (P1), then re-download the PC config.
+
+### Phase 6 — User dashboard devices view
+
+- [ ] Devices list per region, **Add device**, Download / QR / Delete, outdated banner, per-device timer.
+
+### Phase 7 — AJBrowser connection (VPN backend side)
+
+- [ ] **App tokens:** `POST /api/auth/device-login` → long-lived device token (hashed in DB); table `AppToken`
+  (user, device, last used, IP, revoked). Admin list + **Revoke**.
+- [ ] `GET /api/app/regions`, `POST /api/app/config` (creates/returns the `Browser` device config for a region).
+- [ ] Per-client switch (allow WireGuard app / AJBrowser per plan or user).
+- [ ] Minimum AJBrowser version (`GET /api/app/info` → "please update").
+- [ ] Default region for the browser; browser-only policy (region switching, ad-block DNS, kill switch).
+- [ ] Decide whether to share one account with Link Cloud (see open questions).
+
+### Phase 8+ — Backlog
+
+See [section 10](#10-extra-admin-actions-backlog).
+
+---
+
+## 10. Extra admin actions (backlog)
+
+⭐ = recommended early.
+
+### AJBrowser connection
+- ⭐ App tokens with revoke · ⭐ per-client switch · minimum version · default region · browser policy (kill switch,
+  region switching, ad-block DNS) · Link Cloud single account (optional)
+
+### Users and plans
+- ⭐ User list with search (plan, role, devices, data used, last online)
+- ⭐ Change plan / extend time / unlimited (move `customDuration` to user level)
+- Suspend / ban user (removes peers in every region, blocks sign-in)
+- Kick device (disconnect now, keep device) · reset password · "view as user" · device limit per plan
+
+### Servers and regions
+- ⭐ Server health page (SSH, `wg0`, CPU/RAM/disk, uptime, reboot-required, peer count)
+- ⭐ Data usage + estimated AWS cost (from `wg show` transfer counters)
+- Region capacity (max 253 peers per /24; hide when full)
+- Maintenance mode (hide from new users, banner for existing, safe reboot → auto resync)
+- Reboot / restart WireGuard button (with resync after)
+- Edit endpoint / IP (marks configs outdated)
+
+### Security
+- ⭐ Rotate server key (Phase 5) · pin SSH host keys (replace `hostVerifier: () => true`) · audit log · admin 2FA ·
+  encrypt stored WireGuard private keys
+
+### System
+- Backend status (version, uptime, DB, WebSocket clients) · MySQL backup (download + nightly; currently none) ·
+  announcements banner (dashboard + AJBrowser)
+
+### Priority
+1. Phases 1–6 · 2. App tokens + per-client switch · 3. Health + data usage · 4. Users/plans/suspend ·
+5. Audit log, host-key pinning, backups
+
+---
+
+## 11. AJBrowser side plan
+
+Repo: `D:\react\AJBrowser` (C#, WPF, `net10.0-windows`, `Microsoft.Web.WebView2` 1.0.4370.26).
+WebView2 environment is created once in `AJBrowser/Browser/BrowserEnvironment.cs` (`CreateAsync`, with
+`AreBrowserExtensionsEnabled = true`) and shared by all tabs.
+
+### How the proxy is applied
+
+WebView2 has no runtime proxy API; proxy is set with Chromium switches at environment creation:
+
+```csharp
+AdditionalBrowserArguments =
+    "--proxy-server=\"socks5://127.0.0.1:25344\" " +
+    "--proxy-bypass-list=\"<-loopback>\" " +
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp " +  // WebRTC IP leak
+    "--disable-quic"                                               // keep HTTP/3 off the direct path
+```
+
+### Constraints
+
+1. **Changing VPN on/off or region needs a relaunch of the environment**: save tabs → close all WebViews → recreate
+   environment → restore tabs. Per-tab proxy would need separate profiles (heavy; not planned).
+2. Chromium **cannot authenticate to SOCKS5**; HTTP proxy auth may work via `BasicAuthenticationRequested`
+   (unverified). Not needed with wireproxy (local, no auth).
+3. **The app's own HTTP traffic is separate:** download manager, HLS downloader and Link Cloud use .NET `HttpClient`
+   → set `HttpClientHandler.Proxy` / `SocketsHttpHandler.Proxy` to the same SOCKS5 when the VPN is on, or downloads
+   leak the real IP.
+4. DNS: fine with SOCKS5 (remote resolution).
+
+### Steps
+
+1. **Spike:** run wireproxy manually with a Browser-device config; launch WebView2 with `--proxy-server`; confirm IP,
+   WebRTC leak test, environment recreate + tab restore.
+2. Settings: VPN on/off, region, stored config (private key protected with DPAPI) in `settings.json`.
+3. Manage wireproxy process (start/stop, health check, port selection, crash → kill switch behaviour).
+4. Environment recreate on toggle; toolbar VPN button with status (off / connecting / Canada ●).
+5. Route `HttpClient`s through the proxy.
+6. Leak protection + "check my IP" page.
+7. Phase 7 integration: "Sign in to VPN" (device token) → region list → auto-fetch Browser config.
+
+### wireproxy notes
+
+- Single Go binary, ISC license (add to `THIRD-PARTY-NOTICES.md`).
+- Config: a WireGuard config plus a `[Socks5]` section with `BindAddress = 127.0.0.1:<port>`.
+- Check the exact config syntax and current release on GitHub before implementing.
+
+---
+
+## 12. Open questions
+
+1. ~~Is the Canada server registered?~~ **Answered:** yes, `canada-vpn`, active (see section 5). The second region
+   `us-central1-b` also needs the Phase 3 upgrade (resync, MTU) and P14 fix.
+2. Where exactly is the Compose project on `srv991231`? (run the `docker inspect` command above)
+3. Is `15.156.81.55` an Elastic IP?
+4. Free plan rules for devices: how many devices per region? Is the AJBrowser VPN free or paid-only?
+5. One account for VPN + Link Cloud, or separate?
+6. On resync, should peers present on the VPS but missing in DB be removed automatically or only reported?
+
+---
+
+## 13. Reference: commands
+
+### Inspect WireGuard on a VPS
+
+```bash
+sudo wg show interfaces                 # interface name (wg0)
+sudo wg show                            # peers, handshakes, transfer (private key hidden)
+sudo ls -l /etc/wireguard/
+sudo cat /etc/wireguard/wg0.conf        # contains PrivateKey — never share it
+sudo systemctl status wg-quick@wg0
+ip addr show wg0
+sudo /usr/local/bin/vpnctl-wg.sh dump   # what the backend sees
+```
+
+### From the backend machine
+
+```bash
+ssh -i vpnctl_ed25519 vpnctl@<REGION-IP> 'sudo /usr/local/bin/vpnctl-wg.sh dump'
+```
+
+### Backend server (Docker)
+
+```bash
+docker ps -a
+docker inspect vpn-vpn-back-1 --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}'
+cd <that folder> && git pull && docker compose build vpn-back && docker compose up -d
+docker logs vpn-vpn-back-1 -f
+```
+
+### Emergency: re-add the PC peer after a VPS reboot (until Phase 2)
+
+```bash
+sudo /usr/local/bin/vpnctl-wg.sh add-peer <pc-public-key> 10.80.2.2/32
+```
+
+---
+
+## 14. Reference: files
+
+### VPN repo (`D:\react\vpn`)
+
+| File | Purpose |
+|---|---|
+| `docker-compose.yml` | mysql + vpn-back services |
+| `vpn-back/Dockerfile`, `vpn-back/docker-entrypoint.sh` | Image; key copy + `prisma db push` on start |
+| `vpn-back/prisma/schema.prisma` | User, Region, VpnConfig |
+| `vpn-back/src/index.js` | Express + Socket.IO, route mounting |
+| `vpn-back/src/routes/config.js` | Config creation, `generateConfigFile`, my-configs, delete |
+| `vpn-back/src/routes/setup.js` | `run-automation` (admin SSH setup), `register-region` |
+| `vpn-back/src/routes/webhook.js` | handshake, check-expiry, expired |
+| `vpn-back/src/routes/admin/regions.js` | Admin region CRUD |
+| `vpn-back/src/lib/ssh.js` | `execSsh`, `execSshStream` (`hostVerifier: () => true`) |
+| `vpn-back/src/lib/wgKeys.js` | `wg genkey` / `wg pubkey` |
+| `vpn-back/src/lib/ipAlloc.js` | Free IP from `dump` |
+| `vpn-back/src/lib/ppkConverter.js` | PuTTY `.ppk` → OpenSSH |
+| `vpn-back/src/scripts/remote-install.sh` | Full region install (used by run-automation) |
+| `scripts/setup-vpn-region.sh`, `scripts/ec2-vpn-setup.sh`, `scripts/install-monitor.sh`, `scripts/wg-*.sh` | Older/manual setup + monitor/expiry scripts |
+| `vpn-front/src/pages/admin/RegionsDashboard.jsx` | Admin regions UI |
+| `vpn-front/src/pages/Dashboard.jsx` | User dashboard |
+| `vpn-front/src/hooks/useSocket.js` | Socket.IO client |
+| `PROJECT_SUMMARY.md`, `PLAN.md`, `admin-setup-plan.md`, `MONETIZATION_PLAN.md`, `DOCKER_MIGRATION_STEPS.md`, `scripts/NEW_REGION_SETUP_GUIDE.md` | Earlier docs |
+
+### AJBrowser repo (`D:\react\AJBrowser`)
+
+| File | Purpose |
+|---|---|
+| `AJBrowser/Browser/BrowserEnvironment.cs` | Creates the shared WebView2 environment (proxy switches go here) |
+| `AJBrowser/Browser/ExtensionManager.cs` | Loads uBlock Origin Lite |
+| `AJBrowser/Diagnostics/DiagnosticsWindow.xaml.cs` | Debug-only spike window (can test extensions / switches) |
+| `AJBrowser.Core/LinkCloud/LinkCloudClient.cs` | Link Cloud HTTP client (must use the proxy when VPN is on) |
+| `IMPLEMENTATION_PLAN.md`, `PROGRESS.md` | AJBrowser roadmap |
+
+---
+
+## 15. Reference: external links
+
+- WireGuard: https://www.wireguard.com/ · quick start https://www.wireguard.com/quickstart/
+- `wg-quick(8)`: https://git.zx2c4.com/wireguard-tools/about/src/man/wg-quick.8
+- `wg(8)`: https://git.zx2c4.com/wireguard-tools/about/src/man/wg.8
+- wireproxy (WireGuard → SOCKS5/HTTP, user space): https://github.com/whyvl/wireproxy
+- WebView2 `CoreWebView2EnvironmentOptions.AdditionalBrowserArguments`:
+  https://learn.microsoft.com/microsoft-edge/webview2/reference/winrt/microsoft_web_webview2_core/corewebview2environmentoptions
+- WebView2 browser extensions support: https://learn.microsoft.com/microsoft-edge/webview2/how-to/browser-extensions
+- Chromium proxy switches (`--proxy-server`, `--proxy-bypass-list`):
+  https://chromium.googlesource.com/chromium/src/+/HEAD/net/docs/proxy.md
+- Docker Compose restart policy: https://docs.docker.com/reference/compose-file/services/#restart
+- Prisma `db push`: https://www.prisma.io/docs/orm/prisma-migrate/workflows/prototyping-your-schema
