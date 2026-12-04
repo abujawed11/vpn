@@ -15,6 +15,10 @@ export default function RegionsDashboard() {
   // Resync peers: { region, loading, report, error }
   const [resync, setResync] = useState(null);
 
+  // Upgrade server: { region, username, password, sshKey, keyName, phase: "form"|"running"|"done"|"failed", logs, status, error }
+  const [upgrade, setUpgrade] = useState(null);
+  const upgradeLogsEndRef = useRef(null);
+
   // Setup logs state
   const [setupLogs, setSetupLogs] = useState([]);
   const [setupInProgress, setSetupInProgress] = useState(false);
@@ -64,6 +68,20 @@ export default function RegionsDashboard() {
     onSetupError: (data) => {
       setSetupLogs(prev => [...prev, { type: "error", message: "❌ " + data.message }]);
       setSetupInProgress(false);
+    },
+    onUpgradeLog: (data) => {
+      setUpgrade(prev => prev && prev.region.id === data.regionId ? { ...prev, logs: [...prev.logs, data] } : prev);
+      setTimeout(() => upgradeLogsEndRef.current?.scrollIntoView({ behavior: "smooth" }), 100);
+    },
+    onUpgradeComplete: (data) => {
+      setUpgrade(prev => prev && prev.region.id === data.regionId
+        ? { ...prev, phase: "done", status: data.status, logs: [...prev.logs, { type: "success", message: "✅ " + data.message }] }
+        : prev);
+    },
+    onUpgradeError: (data) => {
+      setUpgrade(prev => prev && prev.region.id === data.regionId
+        ? { ...prev, phase: "failed", error: data.message, logs: [...prev.logs, { type: "error", message: "❌ Upgrade failed" }] }
+        : prev);
     },
   });
 
@@ -125,6 +143,38 @@ export default function RegionsDashboard() {
       setResync({ region, loading: false, report: data, error: "" });
     } catch (err) {
       setResync({ region, loading: false, report: null, error: err.message });
+    }
+  }
+
+  function openUpgrade(region) {
+    setUpgrade({ region, username: "ubuntu", password: "", sshKey: null, keyName: "", phase: "form", logs: [], status: null, error: "" });
+  }
+
+  function handleUpgradeKeyFile(e) {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (event) => setUpgrade(prev => ({ ...prev, sshKey: event.target.result, keyName: file.name }));
+    reader.readAsText(file);
+  }
+
+  async function startUpgrade(e) {
+    e.preventDefault();
+    const { region, username, password, sshKey } = upgrade;
+    setUpgrade(prev => ({ ...prev, phase: "running", logs: [], error: "", status: null }));
+    try {
+      const res = await fetch(`${API}/api/admin/regions/${region.id}/upgrade`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ username, password: password || undefined, sshKey: sshKey || undefined }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Upgrade failed to start");
+    } catch (err) {
+      setUpgrade(prev => ({ ...prev, phase: "failed", error: err.message }));
     }
   }
 
@@ -362,6 +412,13 @@ export default function RegionsDashboard() {
                         Resync peers
                       </button>
                       <button
+                        onClick={() => openUpgrade(region)}
+                        className="text-yellow-400 hover:text-yellow-300 text-sm"
+                        title="Install the latest control script and services, set MTU 1420 (peers stay connected)"
+                      >
+                        Upgrade server
+                      </button>
+                      <button
                         onClick={() => openEditModal(region)}
                         className="text-blue-400 hover:text-blue-300 text-sm"
                       >
@@ -381,6 +438,112 @@ export default function RegionsDashboard() {
           </div>
         )}
       </main>
+
+      {/* Upgrade server */}
+      {upgrade && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <div className="bg-gray-800 rounded-lg max-w-2xl w-full p-6 shadow-xl border border-gray-700 max-h-[90vh] overflow-y-auto">
+            <h3 className="text-xl font-bold mb-2">Upgrade server: {upgrade.region.name}</h3>
+            <p className="text-sm text-gray-400 mb-4">
+              Installs the latest control script, the monitor / expiry / resync services and sets MTU 1420.
+              Peers stay connected; WireGuard is not restarted. Needs the server's admin login (not vpnctl).
+            </p>
+
+            {upgrade.phase === "form" && (
+              <form onSubmit={startUpgrade} className="space-y-4">
+                <div>
+                  <label className="block text-sm text-gray-400 mb-1">SSH user</label>
+                  <input
+                    className="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2"
+                    value={upgrade.username}
+                    onChange={(e) => setUpgrade(prev => ({ ...prev, username: e.target.value }))}
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm text-gray-400 mb-1">SSH key (.pem / .ppk)</label>
+                  <input type="file" accept=".pem,.ppk,.key,*" onChange={handleUpgradeKeyFile} className="text-sm text-gray-300" />
+                  {upgrade.keyName && <div className="text-xs text-green-400 mt-1">Loaded {upgrade.keyName}</div>}
+                </div>
+                <div>
+                  <label className="block text-sm text-gray-400 mb-1">or password</label>
+                  <input
+                    type="password"
+                    className="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2"
+                    value={upgrade.password}
+                    onChange={(e) => setUpgrade(prev => ({ ...prev, password: e.target.value }))}
+                  />
+                </div>
+                <div className="flex gap-3 justify-end pt-4 border-t border-gray-700">
+                  <button type="button" onClick={() => setUpgrade(null)} className="px-4 py-2 text-gray-300 hover:text-white transition">
+                    Cancel
+                  </button>
+                  <button type="submit" className="bg-yellow-600 hover:bg-yellow-700 text-white px-6 py-2 rounded transition">
+                    Start upgrade
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {upgrade.phase !== "form" && (
+              <>
+                <div className="bg-black/60 rounded p-3 font-mono text-xs h-72 overflow-y-auto">
+                  {upgrade.logs.length === 0 && upgrade.phase === "running" && <div className="text-gray-500">Connecting...</div>}
+                  {upgrade.logs.map((l, i) => (
+                    <div
+                      key={i}
+                      className={l.type === "error" ? "text-red-400" : l.type === "success" ? "text-green-400" : l.type === "info" ? "text-blue-300" : "text-gray-300"}
+                    >
+                      {l.message}
+                    </div>
+                  ))}
+                  <div ref={upgradeLogsEndRef} />
+                </div>
+
+                {upgrade.error && (
+                  <div className="bg-red-500/20 border border-red-500 text-red-400 px-4 py-2 rounded mt-3 text-sm break-words max-h-32 overflow-y-auto">
+                    {upgrade.error}
+                  </div>
+                )}
+
+                {upgrade.status && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-4 text-sm">
+                    {[
+                      ["Script", `v${upgrade.status.version ?? "?"}`],
+                      ["MTU", `${upgrade.status.mtu ?? "?"} (conf ${upgrade.status.conf_mtu || "-"})`],
+                      ["Peers", upgrade.status.peers ?? "?"],
+                      ["Reboot needed", upgrade.status.reboot_required === "1" ? "yes" : "no"],
+                    ].map(([label, value]) => (
+                      <div key={label} className="bg-gray-700/50 rounded p-3">
+                        <div className="text-gray-400 text-xs">{label}</div>
+                        <div className="font-semibold">{value}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex gap-3 justify-end mt-6 pt-4 border-t border-gray-700">
+                  {upgrade.phase === "failed" && (
+                    <button
+                      onClick={() => setUpgrade(prev => ({ ...prev, phase: "form" }))}
+                      className="px-4 py-2 text-yellow-400 hover:text-yellow-300 transition"
+                    >
+                      Back
+                    </button>
+                  )}
+                  <button
+                    onClick={() => setUpgrade(null)}
+                    disabled={upgrade.phase === "running"}
+                    className="px-4 py-2 text-gray-300 hover:text-white transition disabled:opacity-50"
+                  >
+                    Close
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Resync result */}
       {resync && (

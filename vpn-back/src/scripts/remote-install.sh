@@ -15,9 +15,8 @@ set -euo pipefail
 # 2. Creates vpnctl user with SSH access
 # 3. Sets up WireGuard interface
 # 4. Configures NAT and IP forwarding
-# 5. Creates vpnctl-wg.sh control script
-# 6. Installs monitoring services (wg-monitor, wg-expiry)
-# 7. Starts everything automatically
+# 5. Runs upgrade.sh (must sit next to this script): vpnctl-wg.sh control script + sudoers, wg-monitor, wg-expiry,
+#    wg-resync services, MTU 1420. Existing regions get those parts from upgrade.sh alone ("Upgrade server").
 ###############################################################################
 
 # Color codes for output
@@ -71,6 +70,12 @@ REGION_ID="$2"
 BACKEND_URL="$3"
 WEBHOOK_SECRET="$4"
 
+UPGRADE_SCRIPT="$(dirname "$0")/upgrade.sh"
+if [ ! -f "$UPGRADE_SCRIPT" ]; then
+    log_error "upgrade.sh not found next to this script ($UPGRADE_SCRIPT)"
+    exit 1
+fi
+
 WG_IFACE="wg0"
 WG_PORT="51820"
 SERVER_ADDR="${BASE_IP}.1/24"
@@ -113,7 +118,7 @@ if [[ "$PUBLIC_IP" =~ ^100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\. ]]; then
 fi
 
 echo ""
-log_info "[1/10] Installing packages..."
+log_info "[1/8] Installing packages..."
 export DEBIAN_FRONTEND=noninteractive
 
 # Wait for any existing apt processes to finish
@@ -171,7 +176,7 @@ apt-get install -y wireguard wireguard-tools iptables ufw curl qrencode || {
 log_success "Packages installed"
 
 echo ""
-log_info "[2/10] Creating vpnctl user..."
+log_info "[2/8] Creating vpnctl user..."
 if id "vpnctl" >/dev/null 2>&1; then
     log_success "User vpnctl already exists"
 else
@@ -180,7 +185,7 @@ else
 fi
 
 echo ""
-log_info "[3/10] Setting up SSH keys..."
+log_info "[3/8] Setting up SSH keys..."
 mkdir -p /home/vpnctl/.ssh
 chmod 700 /home/vpnctl/.ssh
 
@@ -193,7 +198,7 @@ chown -R vpnctl:vpnctl /home/vpnctl/.ssh
 log_success "SSH keys configured"
 
 echo ""
-log_info "[4/10] Enabling IPv4 forwarding..."
+log_info "[4/8] Enabling IPv4 forwarding..."
 cat <<EOF >/etc/sysctl.d/99-wireguard.conf
 net.ipv4.ip_forward=1
 net.ipv4.conf.all.rp_filter=0
@@ -205,55 +210,7 @@ sysctl --system 2>&1 | grep -v "permission denied" || true
 log_success "IPv4 forwarding enabled"
 
 echo ""
-log_info "[5/10] Creating vpnctl-wg.sh control script..."
-cat > /usr/local/bin/vpnctl-wg.sh << 'SCRIPT'
-#!/usr/bin/env bash
-set -euo pipefail
-
-WG_IFACE="wg0"
-
-case "${1:-}" in
-  dump)
-    wg show "$WG_IFACE" dump
-    ;;
-
-  add-peer)
-    if [ "$#" -ne 3 ]; then
-      echo "Usage: $0 add-peer <pubkey> <allowed-ip>"
-      exit 1
-    fi
-    PUBKEY="$2"
-    ALLOWED_IP="$3"
-    wg set "$WG_IFACE" peer "$PUBKEY" allowed-ips "$ALLOWED_IP"
-    ;;
-
-  remove-peer)
-    if [ "$#" -ne 2 ]; then
-      echo "Usage: $0 remove-peer <pubkey>"
-      exit 1
-    fi
-    PUBKEY="$2"
-    wg set "$WG_IFACE" peer "$PUBKEY" remove
-    ;;
-
-  *)
-    echo "Usage: $0 {dump|add-peer|remove-peer}"
-    exit 1
-    ;;
-esac
-SCRIPT
-
-chmod +x /usr/local/bin/vpnctl-wg.sh
-log_success "vpnctl-wg.sh created"
-
-echo ""
-log_info "[6/10] Configuring sudoers..."
-echo 'vpnctl ALL=(root) NOPASSWD: /usr/local/bin/vpnctl-wg.sh' > /etc/sudoers.d/vpnctl
-chmod 440 /etc/sudoers.d/vpnctl
-log_success "Sudoers configured"
-
-echo ""
-log_info "[7/10] Setting up WireGuard..."
+log_info "[5/8] Setting up WireGuard..."
 mkdir -p /etc/wireguard
 chmod 700 /etc/wireguard
 
@@ -299,6 +256,8 @@ cat <<EOF >/etc/wireguard/${WG_IFACE}.conf
 Address = ${SERVER_ADDR}
 ListenPort = ${WG_PORT}
 PrivateKey = ${SERVER_PRIV}
+# 1420 fits WireGuard over a 1500-byte internet path (AWS's jumbo-frame MTU 9001 would otherwise give 8921)
+MTU = 1420
 
 # NAT + forwarding
 PostUp = iptables -A FORWARD -i ${WG_IFACE} -j ACCEPT; iptables -A FORWARD -o ${WG_IFACE} -j ACCEPT; iptables -t nat -A POSTROUTING -o ${OUT_IFACE} -j MASQUERADE
@@ -311,7 +270,7 @@ chmod 600 /etc/wireguard/${WG_IFACE}.conf
 log_success "WireGuard config created"
 
 echo ""
-log_info "[8/10] Starting WireGuard..."
+log_info "[6/8] Starting WireGuard..."
 
 # Stop existing WireGuard if running
 if systemctl is-active --quiet wg-quick@${WG_IFACE}; then
@@ -356,198 +315,13 @@ else
 fi
 
 echo ""
-log_info "[9/10] Installing monitoring services..."
-
-# Create wg-monitor.sh
-cat > /usr/local/bin/wg-monitor.sh << EOF
-#!/bin/bash
-BACKEND_URL="${BACKEND_URL}/api/webhook/handshake"
-REGION_ID="${REGION_ID}"
-WEBHOOK_SECRET="${WEBHOOK_SECRET}"
-WG_INTERFACE="wg0"
-STATE_FILE="/tmp/wg-handshakes-notified"
-CHECK_INTERVAL=15
-
-touch "\$STATE_FILE"
-
-log() {
-    echo "[\$(date '+%Y-%m-%d %H:%M:%S')] \$1"
-}
-
-log "Starting WireGuard monitor for \$REGION_ID (\$WG_INTERFACE)"
-
-while true; do
-    wg show "\$WG_INTERFACE" dump 2>/dev/null | tail -n +2 | while IFS=\$'	' read -r pubkey preshared endpoint allowed_ips handshake rx tx keepalive; do
-        if [ "\$handshake" = "0" ] || [ -z "\$handshake" ]; then
-            continue
-        fi
-
-        if grep -q "^\${pubkey}\$" "\$STATE_FILE" 2>/dev/null; then
-            continue
-        fi
-
-        log "New handshake detected for peer: \${pubkey:0:8}..."
-
-        response=\$(curl -s -w "\n%{http_code}" -X POST "\$BACKEND_URL" -H "Content-Type: application/json" -d "{\"regionId\":\"\$REGION_ID\",\"publicKey\":\"\$pubkey\",\"timestamp\":\$handshake,\"secret\":\"\$WEBHOOK_SECRET\"}")
-
-        http_code=\$(echo "\$response" | tail -n1)
-        body=\$(echo "\$response" | head -n -1)
-
-        if [ "\$http_code" = "200" ]; then
-            log "Backend notified successfully: \$body"
-            echo "\$pubkey" >> "\$STATE_FILE"
-        else
-            log "Failed to notify backend (HTTP \$http_code): \$body"
-        fi
-    done
-
-    sleep "\$CHECK_INTERVAL"
-done
-EOF
-
-chmod +x /usr/local/bin/wg-monitor.sh
-
-# Create wg-expiry.sh
-cat > /usr/local/bin/wg-expiry.sh << EOF
-#!/bin/bash
-BACKEND_URL="${BACKEND_URL}/api/webhook/expired"
-CHECK_EXPIRY_URL="${BACKEND_URL}/api/webhook/check-expiry"
-REGION_ID="${REGION_ID}"
-WEBHOOK_SECRET="${WEBHOOK_SECRET}"
-WG_INTERFACE="wg0"
-STATE_FILE="/tmp/wg-handshakes-notified"
-CHECK_INTERVAL=60
-
-log() {
-    echo "[\$(date '+%Y-%m-%d %H:%M:%S')] \$1"
-}
-
-log "Starting WireGuard expiry handler for \$REGION_ID (\$WG_INTERFACE)"
-
-while true; do
-    response=\$(curl -s -w "\n%{http_code}" -X POST "\$CHECK_EXPIRY_URL" -H "Content-Type: application/json" -d "{\"regionId\":\"\$REGION_ID\",\"secret\":\"\$WEBHOOK_SECRET\"}")
-
-    http_code=\$(echo "\$response" | tail -n1)
-    body=\$(echo "\$response" | head -n -1)
-
-    if [ "\$http_code" = "200" ]; then
-        expired_peers=\$(echo "\$body" | grep -oP '"expiredPeers":\s*\[\K[^\]]*' | tr -d '"' | tr ',' '
-')
-
-        for pubkey in \$expired_peers; do
-            if [ -n "\$pubkey" ]; then
-                log "Removing expired peer: \${pubkey:0:8}..."
-
-                wg set "\$WG_INTERFACE" peer "\$pubkey" remove
-
-                if [ \$? -eq 0 ]; then
-                    log "Peer removed successfully"
-
-                    curl -s -X POST "\$BACKEND_URL" -H "Content-Type: application/json" -d "{\"regionId\":\"\$REGION_ID\",\"publicKey\":\"\$pubkey\",\"secret\":\"\$WEBHOOK_SECRET\"}"
-
-                    sed -i "/^\${pubkey}\$/d" "\$STATE_FILE" 2>/dev/null
-                else
-                    log "Failed to remove peer"
-                fi
-            fi
-        done
-    fi
-
-    sleep "\$CHECK_INTERVAL"
-done
-EOF
-
-chmod +x /usr/local/bin/wg-expiry.sh
-
-# Create systemd services
-cat > /etc/systemd/system/wg-monitor.service << 'SERVICE'
-[Unit]
-Description=WireGuard Handshake Monitor
-After=network.target wg-quick@wg0.service
-Wants=wg-quick@wg0.service
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/wg-monitor.sh
-Restart=always
-RestartSec=5
-StandardOutput=journal
-StandardError=journal
-
-[Install]
-WantedBy=multi-user.target
-SERVICE
-
-cat > /etc/systemd/system/wg-expiry.service << 'SERVICE'
-[Unit]
-Description=WireGuard Peer Expiry Handler
-After=network.target wg-quick@wg0.service
-Wants=wg-quick@wg0.service
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/wg-expiry.sh
-Restart=always
-RestartSec=5
-StandardOutput=journal
-StandardError=journal
-
-[Install]
-WantedBy=multi-user.target
-SERVICE
-
-# wg-resync: after wg0 starts (boot or restart) ask the backend to re-add the peers from its database, because peers
-# added with `wg set` live only in memory. Same as install-resync.sh (used for existing regions).
-cat > /usr/local/bin/wg-resync.sh << EOF
-#!/bin/bash
-# Tells the backend that wg0 came up so it re-adds the peers from its database. Retries for ~15 minutes in case the
-# backend is down too (e.g. both servers rebooted).
-URL="${BACKEND_URL}/api/webhook/region-boot"
-BODY='{"regionId":"${REGION_ID}","secret":"${WEBHOOK_SECRET}"}'
-
-for i in \$(seq 1 60); do
-  code=\$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -X POST "\$URL" -H 'Content-Type: application/json' -d "\$BODY")
-  case "\$code" in
-    200|202) echo "Backend notified (HTTP \$code), resync started"; exit 0 ;;
-    401|404) echo "Backend rejected the request (HTTP \$code): wrong webhook secret, region not registered, or backend not updated yet"; exit 1 ;;
-  esac
-  echo "Attempt \$i: HTTP \$code, retrying in 15s"
-  sleep 15
-done
-echo "Gave up; the backend also resyncs every region when it starts, or use Resync peers in the admin panel"
-exit 1
-EOF
-# Holds the webhook secret: root only
-chmod 700 /usr/local/bin/wg-resync.sh
-
-cat > /etc/systemd/system/wg-resync.service << 'SERVICE'
-[Unit]
-Description=Ask the VPN backend to re-add WireGuard peers after wg0 starts
-After=network-online.target wg-quick@wg0.service
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/bin/wg-resync.sh
-StandardOutput=journal
-StandardError=journal
-
-[Install]
-# Started at boot and every time wg-quick@wg0 is (re)started
-WantedBy=multi-user.target wg-quick@wg0.service
-SERVICE
-
-log_info "Starting monitoring services..."
-systemctl daemon-reload
-systemctl enable wg-monitor wg-expiry
-systemctl restart wg-monitor wg-expiry
-# Enabled only: the region is registered in the backend after this script, so there is nothing to resync yet
-systemctl enable wg-resync
-
-log_success "Monitoring services installed and started"
+log_info "[7/8] Installing control script and services (upgrade.sh)..."
+# The secret goes through stdin so it does not show up in sudo/process logs
+printf '%s\n' "$WEBHOOK_SECRET" | bash "$UPGRADE_SCRIPT" --secret-stdin "$REGION_ID" "$BACKEND_URL"
+log_success "Control script and services installed"
 
 echo ""
-log_info "[10/10] Verifying installation..."
+log_info "[8/8] Verifying installation..."
 
 # Check WireGuard status
 if systemctl is-active --quiet wg-quick@${WG_IFACE}; then

@@ -217,7 +217,7 @@ Earlier in the discussion, before the VPN app was examined, manual SSH steps wer
   be broken. → Use the app's rotate-key action (Phase 5).
 - ❌ **Re-running `remote-install.sh` on an existing region** (it rewrites `wg0.conf` and restarts WireGuard).
 
-Until Phase 2 ships: **avoid rebooting the Canada VPS** or restarting `wg-quick@wg0`. If it happens, the user's peer
+Until Phases 2 + 3 are deployed and the region is upgraded: **avoid rebooting the Canada VPS** or restarting `wg-quick@wg0`. If it happens, the user's peer
 must be re-added (`sudo /usr/local/bin/vpnctl-wg.sh add-peer <pc-public-key> 10.80.2.2/32`).
 
 Until Phase 1 ships: after rebooting `srv991231`, run `docker compose up -d` in the project folder.
@@ -318,41 +318,62 @@ Canada (Toronto)        ● online
 - [x] VPS: `wg-resync.service` (oneshot, `After=wg-quick@wg0.service`, `WantedBy=multi-user.target
   wg-quick@wg0.service` → runs at boot **and** on every `wg-quick@wg0` restart) running `/usr/local/bin/wg-resync.sh`
   (root-only, holds the secret; retries for ~15 min while the backend is unreachable).
-  - Existing regions: `vpn-back/src/scripts/install-resync.sh` (does not touch WireGuard or peers; with no arguments
-    reads region ID / backend URL / secret from the existing `wg-monitor.sh`).
-  - New regions: included in `remote-install.sh` (enabled only; the region is registered after the script).
+  - Installed by `upgrade.sh` (Phase 3): existing regions via **Upgrade server**, new regions via
+    `remote-install.sh` (which runs `upgrade.sh`). (An interim `install-resync.sh` was replaced by `upgrade.sh`.)
 - [x] `POST /api/admin/regions/:id/resync` (`{ removeOrphans? }`) + **Resync peers** button and result window in
   `RegionsDashboard.jsx`.
 - [x] `execSsh(..., { quiet: true })` for `dump`: its first line is the server's **private key**, which was being
   copied into the container logs (`docker logs vpn-vpn-back-1`). Consider old logs as having contained it (P1).
 
-#### Phase 2 deploy steps
+Phase 2 and Phase 3 deploy together (the VPS side of Phase 2 is installed by the Phase 3 upgrade): see
+**Phase 2 + 3 deploy steps** below.
 
-1. Deploy the backend + frontend (same as Phase 1 steps 2, 4, 5; no DB migration in this phase). The startup resync
-   shows in `docker logs vpn-vpn-back-1` as `Resync canada-vpn (backend-start): ...`.
-2. On **each** region VPS (Canada, us-central1-b), as the admin user (`ubuntu`), copy the installer and run it:
-   `scp vpn-back/src/scripts/install-resync.sh ubuntu@<REGION-IP>:` then
-   `ssh ubuntu@<REGION-IP> 'sudo bash install-resync.sh'`. It ends with a test call, which should print
-   `✅ wg-resync installed and working`; check with `journalctl -u wg-resync -n 20`.
-   If it says it could not read the settings (older monitor script), pass them:
-   `sudo bash install-resync.sh <region-id> https://<backend-url> <webhook-secret>`.
-3. Admin panel → **Resync peers** on each region: expect "Server and database already match" (or orphans listed;
-   decide before pressing **Remove orphans** — e.g. a peer added by hand).
-4. Real test (when convenient; the PC tunnel drops for a moment): on the VPS `sudo systemctl restart wg-quick@wg0`
+### Phase 3 — New control script + Upgrade server  ✅ code done (not deployed yet)
+
+- [x] `vpn-back/src/scripts/upgrade.sh` — the single source for everything the backend manages on a region
+  (idempotent; never rewrites peers, restarts WireGuard or changes the server key):
+  - `vpnctl-wg.sh` v2: `dump`, `add-peer`, `remove-peer` (now validate the key and `a.b.c.d/32` — the script runs as
+    root for the vpnctl user), `set-mtu <n>` (live + `wg0.conf`), `rotate-key` (for Phase 5: new key live with
+    `wg set private-key`, old key/conf kept as `*.old`, prints `PUBLIC_KEY=`), `status` (key=value: version, iface,
+    MTU live/conf, peers, uptime, reboot-required, load, RAM, disk, helper services — never the private key),
+    `version`. Sudoers rule rewritten and checked with `visudo -cf`.
+  - Settings (region ID, backend URL, webhook secret) moved to `/etc/vpnctl/agent.env` (root only, `600`).
+    `wg-monitor.sh`, `wg-expiry.sh`, `wg-resync.sh` read it and are root-only (`700`); before, the secret was inside
+    world-readable scripts. First run on an old region reads the settings from the old `wg-monitor.sh`.
+  - `wg-monitor` / `wg-expiry` rewritten with the same behaviour plus: secret JSON-escaped, `curl --max-time`,
+    state file in `/run` (cleared at boot, like the peers), monitor stops re-posting peers the backend answers 404
+    for, expiry only accepts valid keys.
+  - Services: wg-monitor, wg-expiry (restarted), wg-resync (enabled).
+  - MTU 1420 live and `MTU = 1420` in `wg0.conf` (a dated backup of `wg0.conf` is made first).
+  - Ends with the `status` output and `UPGRADE_OK version=2`.
+  - The webhook secret is passed on **stdin** (`--secret-stdin`), so it is not on a command line that sudo logs.
+- [x] `POST /api/admin/regions/:id/upgrade` (`{ username, sshKey? | password? }`): uploads `upgrade.sh` to a temp
+  dir, runs it with sudo, streams the log over Socket.IO (`upgrade:log` / `upgrade:complete` / `upgrade:error`),
+  then reads `status` **as vpnctl** to prove the backend's own access still works. The backend URL is passed only if
+  `BACKEND_URL` is set; otherwise the server keeps the one it has. One upgrade per region at a time.
+- [x] `GET /api/admin/regions/:id/status` (needs the upgraded script).
+- [x] **Upgrade server** button + window (SSH user, key/.ppk or password, live log, status tiles).
+- [x] `remote-install.sh`: `MTU = 1420` in `wg0.conf`; its own copies of `vpnctl-wg.sh`, sudoers and the
+  monitor/expiry/resync services removed — it runs `upgrade.sh` instead. `run-automation` uploads both scripts.
+- [x] Client config template (`generateConfigFile`): `MTU = 1420`.
+- [ ] Run the upgrade on the Canada VPS and on `us-central1-b` (deploy steps below).
+
+#### Phase 2 + 3 deploy steps
+
+1. Deploy the backend + frontend (same as Phase 1 steps 2, 4, 5; no DB migration in these phases). The startup
+   resync shows in `docker logs vpn-vpn-back-1` as `Resync canada-vpn (backend-start): ...` — on servers that are
+   not upgraded yet it works too (it only uses `dump` / `add-peer`).
+2. Optional: set `BACKEND_URL=https://<backend-url>` in `vpn-back/.env` (else the region keeps the URL it has).
+3. Admin panel → **Upgrade server** on `canada-vpn`: user `ubuntu`, the AWS `.pem`/`.ppk`. Expect `UPGRADE_OK` and
+   status tiles: script v2, MTU 1420 (conf 1420). Then the same for `us-central1-b` (its own user/key).
+   Manual alternative: `scp vpn-back/src/scripts/upgrade.sh ubuntu@<IP>:` and `ssh ubuntu@<IP> 'sudo bash upgrade.sh'`.
+4. **Resync peers** on each region: expect "Server and database already match" (or orphans listed; decide before
+   pressing **Remove orphans** — e.g. a peer added by hand).
+5. Check on the VPS: `systemctl is-enabled wg-resync`, `journalctl -u wg-monitor -n 20`, `ip link show wg0` (mtu 1420).
+6. Real test (when convenient; the PC tunnel drops for a moment): `sudo systemctl restart wg-quick@wg0`
    → within ~10–30 s `sudo wg show` lists the peers again and the PC reconnects.
-
-### Phase 3 — New control script + Upgrade server
-
-- [ ] New `vpnctl-wg.sh` commands: `dump`, `add-peer`, `remove-peer` (existing) + `set-mtu`, `rotate-key`, `status`
-  (iface up, MTU, uptime, reboot-required, CPU/RAM/disk).
-- [ ] New `upgrade.sh` (idempotent, never rewrites peers or restarts WireGuard): replace `vpnctl-wg.sh`, install
-  `wg-resync.service`, update monitor/expiry scripts, set MTU 1420 live (`ip link set mtu 1420 dev wg0`) and add
-  `MTU = 1420` to `wg0.conf`.
-- [ ] `POST /api/admin/regions/:id/upgrade` (uses admin SSH creds, like run-automation; streams logs via Socket.IO)
-  + **Upgrade server** button.
-- [ ] `remote-install.sh`: MTU 1420 + new script + resync service for new regions.
-- [ ] Client config template (`generateConfigFile` in `routes/config.js`): add `MTU = 1420`.
-- [ ] Run the upgrade on the Canada VPS.
+7. Optional: re-download the PC config to get `MTU = 1420` in it (WireGuard for Windows already picks 1420 by
+   default, so this is cosmetic).
 
 ### Phase 4 — Admin peers page
 
@@ -550,7 +571,10 @@ sudo /usr/local/bin/vpnctl-wg.sh add-peer <pc-public-key> 10.80.2.2/32
 | `vpn-back/src/lib/wgKeys.js` | `wg genkey` / `wg pubkey` |
 | `vpn-back/src/lib/ipAlloc.js` | Free IP from `dump` |
 | `vpn-back/src/lib/ppkConverter.js` | PuTTY `.ppk` → OpenSSH |
-| `vpn-back/src/scripts/remote-install.sh` | Full region install (used by run-automation) |
+| `vpn-back/src/scripts/remote-install.sh` | Full region install (used by run-automation); runs `upgrade.sh` |
+| `vpn-back/src/scripts/upgrade.sh` | Control script, agent services, MTU on a region (Upgrade server; safe on live servers) |
+| `vpn-back/src/lib/wgServer.js` | vpnctl commands over SSH: dump parsing, add/remove peer, status |
+| `vpn-back/src/lib/resync.js` | Peer resync (DB → server) |
 | `scripts/setup-vpn-region.sh`, `scripts/ec2-vpn-setup.sh`, `scripts/install-monitor.sh`, `scripts/wg-*.sh` | Older/manual setup + monitor/expiry scripts |
 | `vpn-front/src/pages/admin/RegionsDashboard.jsx` | Admin regions UI |
 | `vpn-front/src/pages/Dashboard.jsx` | User dashboard |

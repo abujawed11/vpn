@@ -324,6 +324,7 @@ function generateConfigFile(privateKey, ip, region, adBlockEnabled = false) {
 PrivateKey = ${privateKey}
 Address = ${ip}/32
 DNS = ${dns}
+MTU = 1420
 
 [Peer]
 PublicKey = ${region.serverPublicKey}

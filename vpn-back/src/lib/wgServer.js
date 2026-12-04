@@ -66,6 +66,20 @@ export async function removePeer(region, publicKey) {
   await execSsh(sshTarget(region), removePeerCommand(publicKey));
 }
 
+// `vpnctl-wg.sh status` (control script v2+, installed by upgrade.sh): key=value lines -> object
+export function parseStatus(text) {
+  const out = {};
+  for (const line of text.split("\n")) {
+    const m = line.trim().match(/^([a-z_]+)=(.*)$/);
+    if (m) out[m[1]] = m[2];
+  }
+  return out;
+}
+
+export async function getStatus(region) {
+  return parseStatus(await execSsh(sshTarget(region), `${VPNCTL} status`, { quiet: true }));
+}
+
 // Runs several vpnctl commands over one SSH connection; stops at the first failure.
 export async function runBatch(region, commands) {
   if (commands.length === 0) return;
