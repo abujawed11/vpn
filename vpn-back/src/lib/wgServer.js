@@ -33,6 +33,18 @@ export function parseDumpPeers(dumpText) {
   });
 }
 
+// dumpPeers with a short per-region cache, for things polled by many dashboards (user device status).
+// Failures are cached too, so an unreachable server isn't retried on every poll.
+const dumpCache = new Map(); // regionId -> { at, promise }
+export function dumpPeersCached(region, ttlMs = 20_000) {
+  const hit = dumpCache.get(region.id);
+  if (hit && Date.now() - hit.at < ttlMs) return hit.promise;
+  const promise = dumpPeers(region);
+  dumpCache.set(region.id, { at: Date.now(), promise });
+  promise.catch(() => {}); // a cached rejection must not be reported as unhandled
+  return promise;
+}
+
 export async function dumpPeers(region) {
   // quiet: the dump's first line is the server's private key
   const dump = await execSsh(sshTarget(region), `${VPNCTL} dump`, { quiet: true });

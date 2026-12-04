@@ -2,7 +2,7 @@ import express from "express";
 import { genWgKeypair } from "../lib/wgKeys.js";
 import { execSsh } from "../lib/ssh.js";
 import { pickFreeIpFromDump } from "../lib/ipAlloc.js";
-import { sshTarget, addPeerCommand, removePeer } from "../lib/wgServer.js";
+import { sshTarget, addPeerCommand, removePeer, dumpPeersCached } from "../lib/wgServer.js";
 import { authenticateToken } from "../middleware/auth.js";
 import prisma from "../lib/prisma.js";
 
@@ -273,6 +273,42 @@ router.get("/my-configs", authenticateToken, async (req, res) => {
     });
   } catch (e) {
     console.error("GET CONFIGS ERROR:", e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// GET /api/config/my-devices-status - live state of the user's devices, read from the regions' WireGuard servers
+// (cached ~20 s per region). Only the user's own peers are returned.
+// { regions: { [regionId]: { online, error? } }, devices: { [configId]: { onServer, latestHandshake, rx, tx } } }
+router.get("/my-devices-status", authenticateToken, async (req, res) => {
+  try {
+    const configs = await prisma.vpnConfig.findMany({
+      where: { userId: req.user.userId, isActive: true },
+      select: { id: true, regionId: true, publicKey: true },
+    });
+    const regionIds = [...new Set(configs.map((c) => c.regionId))];
+    const regions = await prisma.region.findMany({ where: { id: { in: regionIds } } });
+
+    const result = { regions: {}, devices: {} };
+    await Promise.all(
+      regions.map(async (region) => {
+        try {
+          const peers = new Map((await dumpPeersCached(region)).map((p) => [p.publicKey, p]));
+          result.regions[region.id] = { online: true };
+          for (const c of configs.filter((c) => c.regionId === region.id)) {
+            const p = peers.get(c.publicKey);
+            result.devices[c.id] = p
+              ? { onServer: true, latestHandshake: p.latestHandshake, rx: p.rx, tx: p.tx }
+              : { onServer: false, latestHandshake: 0, rx: 0, tx: 0 };
+          }
+        } catch {
+          result.regions[region.id] = { online: false, error: "Server not reachable" };
+        }
+      })
+    );
+    res.json(result);
+  } catch (e) {
+    console.error("DEVICE STATUS ERROR:", e);
     res.status(500).json({ error: e.message });
   }
 });

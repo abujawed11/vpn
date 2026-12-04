@@ -437,9 +437,24 @@ The PC tunnel is down from step 2 until step 6.
   Elastic IP attached to a running instance costs about the same as now. An Elastic IP **not** attached to a running
   instance is still billed — release it if the server is ever removed.
 
-### Phase 6 — User dashboard devices view
+### Phase 6 — User dashboard devices view  ✅ code done (not deployed yet)
 
-- [ ] Devices list per region, **Add device**, Download / QR / Delete, outdated banner, per-device timer.
+- [x] "My Devices" grouped by region, with a server online/offline dot per region (`vpn-front/src/pages/Dashboard.jsx`).
+- [x] Per device: name + icon (💻 / 🌐 AJBrowser), IP, **connected / last seen …** (handshake within 3 min =
+  connected), download/upload since the server's WireGuard started, status badge, outdated banner.
+- [x] **+ Add device** per region: inline name field with suggestions (PC, Phone, Laptop, Tablet — ones already used
+  are hidden), refuses a duplicate name, creates and downloads the config. The top card is now "Add a Device" (for
+  a region with no devices yet; admin duration / ad-block options still there).
+- [x] Download / **QR** / Delete per device. QR is drawn in the browser with the `qrcode` npm package (new frontend
+  dependency) for the WireGuard mobile app; the window warns that it contains the private key. Expired devices show
+  **Get new config**.
+- [x] Per-device timer bar now uses the real session length (`expiresAt − firstHandshakeAt`), was hard-coded to
+  5 minutes; label "N of M min left".
+- [x] Backend: `GET /api/config/my-devices-status` → live state of the user's own peers only, from `dump` cached
+  ~20 s per region (`dumpPeersCached` in `lib/wgServer.js`), so dashboards polling every 30 s don't each open an
+  SSH connection; an unreachable server is cached too.
+- Note: `npm audit` on `vpn-front` reports existing high-severity advisories in vite, react-router, socket.io-client
+  (ws / socket.io-parser), rollup, postcss — not from `qrcode`. Worth an `npm audit fix` / upgrade pass (backlog).
 
 ### Phase 7 — AJBrowser connection (VPN backend side)
 
@@ -617,7 +632,7 @@ sudo /usr/local/bin/vpnctl-wg.sh add-peer <pc-public-key> 10.80.2.2/32
 | `vpn-back/src/lib/resync.js` | Peer resync (DB → server) |
 | `scripts/setup-vpn-region.sh`, `scripts/ec2-vpn-setup.sh`, `scripts/install-monitor.sh`, `scripts/wg-*.sh` | Older/manual setup + monitor/expiry scripts |
 | `vpn-front/src/pages/admin/RegionsDashboard.jsx` | Admin regions UI |
-| `vpn-front/src/pages/Dashboard.jsx` | User dashboard |
+| `vpn-front/src/pages/Dashboard.jsx` | User dashboard: devices per region, add device, download / QR / delete, live status |
 | `vpn-front/src/hooks/useSocket.js` | Socket.IO client |
 | `PROJECT_SUMMARY.md`, `PLAN.md`, `admin-setup-plan.md`, `MONETIZATION_PLAN.md`, `DOCKER_MIGRATION_STEPS.md`, `scripts/NEW_REGION_SETUP_GUIDE.md` | Earlier docs |
 
