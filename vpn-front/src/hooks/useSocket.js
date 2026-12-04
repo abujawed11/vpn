@@ -59,6 +59,14 @@ export function useSocket(token, callbacks = {}) {
       callbacks.onSetupError?.(data);
     });
 
+    // A region's server key / endpoint / DNS changed: configs downloaded before are outdated
+    socket.on("config:outdated", (data) => callbacks.onConfigOutdated?.(data));
+
+    // Region upgrade events (admin "Upgrade server")
+    socket.on("upgrade:log", (data) => callbacks.onUpgradeLog?.(data));
+    socket.on("upgrade:complete", (data) => callbacks.onUpgradeComplete?.(data));
+    socket.on("upgrade:error", (data) => callbacks.onUpgradeError?.(data));
+
     return () => {
       socket.disconnect();
     };

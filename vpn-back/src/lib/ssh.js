@@ -8,7 +8,13 @@ export function loadPrivateKey() {
 }
 
 // Streaming version for real-time output
-export function execSshStream({ host, username, privateKey, password }, command, onData, onError) {
+export function execSshStream(
+  { host, username, privateKey, password },
+  command,
+  onData,
+  onError,
+  { successMessage = "Setup completed successfully!" } = {}
+) {
   return new Promise((resolve, reject) => {
     const conn = new Client();
     let stdout = "";
@@ -29,7 +35,7 @@ export function execSshStream({ host, username, privateKey, password }, command,
             .on("close", (code) => {
               conn.end();
               if (code === 0) {
-                if (onData) onData({ type: "success", message: "Setup completed successfully!" });
+                if (onData && successMessage) onData({ type: "success", message: successMessage });
                 return resolve(stdout.trim());
               }
               const error = new Error(`SSH failed (code=${code}): ${stderr || stdout}`);

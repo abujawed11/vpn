@@ -3,6 +3,7 @@ import prisma from "../lib/prisma.js";
 import { loadPrivateKey, execSsh, execSshStream } from "../lib/ssh.js";
 import { authenticateToken, isAdmin } from "../middleware/auth.js";
 import { processSSHKey } from "../lib/ppkConverter.js";
+import { regionIdError, baseIpError } from "../lib/regionValidation.js";
 import fs from "fs";
 import path from "path";
 
@@ -10,12 +11,17 @@ const router = Router();
 
 // POST /run-automation - SSH and setup a new server (with real-time logs)
 router.post("/run-automation", authenticateToken, isAdmin, async (req, res) => {
-  const { host, username, password, sshKey, baseIp, regionId } = req.body;
+  const { host, username, password, sshKey } = req.body;
+  const baseIp = typeof req.body.baseIp === "string" ? req.body.baseIp.trim() : req.body.baseIp;
+  const regionId = typeof req.body.regionId === "string" ? req.body.regionId.trim() : req.body.regionId;
   const userId = req.user.userId;
 
   if (!host || !username || !baseIp || !regionId) {
     return res.status(400).json({ error: "Missing required fields (host, username, baseIp, regionId)" });
   }
+  // These go into a shell command on the new server, so they must be plain values
+  const invalid = regionIdError(regionId) || baseIpError(baseIp);
+  if (invalid) return res.status(400).json({ error: invalid });
 
   try {
     let privateKey = null;
@@ -45,7 +51,11 @@ router.post("/run-automation", authenticateToken, isAdmin, async (req, res) => {
     if (!fs.existsSync(scriptPath)) {
         throw new Error(`Setup script not found at ${scriptPath}`);
     }
-    const scriptContent = fs.readFileSync(scriptPath, "utf8");
+    const scriptContent = fs.readFileSync(scriptPath, "utf8").replace(/\r\n/g, "\n");
+    // remote-install.sh runs upgrade.sh (control script + services) from its own folder
+    const upgradeContent = fs
+      .readFileSync(path.resolve(process.cwd(), "src", "scripts", "upgrade.sh"), "utf8")
+      .replace(/\r\n/g, "\n");
 
     console.log(`🚀 Starting automation for ${regionId} at ${host}...`);
 
@@ -65,15 +75,14 @@ router.post("/run-automation", authenticateToken, isAdmin, async (req, res) => {
     }
 
     // Prepare the command to upload and run
-    const remoteScriptPath = "/tmp/setup-vpn.sh";
-    const scriptBase64 = Buffer.from(scriptContent).toString('base64');
+    const b64 = (s) => Buffer.from(s).toString('base64');
 
     const commands = [
-        `echo '${scriptBase64}' | base64 -d > ${remoteScriptPath}`,
-        `chmod +x ${remoteScriptPath}`,
-        `sudo bash ${remoteScriptPath} "${baseIp}" "${regionId}" "${backendUrl}" "${webhookSecret}"`,
-        `rm ${remoteScriptPath}`
-    ].join(" && ");
+        `d=$(mktemp -d)`,
+        `echo '${b64(scriptContent)}' | base64 -d > "$d/remote-install.sh"`,
+        `echo '${b64(upgradeContent)}' | base64 -d > "$d/upgrade.sh"`,
+        `sudo bash "$d/remote-install.sh" "${baseIp}" "${regionId}" "${backendUrl}" "${webhookSecret}"`,
+    ].join(" && ") + `; rc=$?; [ -n "$d" ] && rm -rf "$d"; exit $rc`;
 
     // Execute SSH with streaming (in background)
     execSshStream(
@@ -197,6 +206,8 @@ router.post("/register-region", async (req, res) => {
     if (!id || !host || !endpoint || !serverPublicKey || !baseIp) {
       return res.status(400).json({ error: "Missing required fields" });
     }
+    const invalid = regionIdError(id) || baseIpError(baseIp);
+    if (invalid) return res.status(400).json({ error: invalid });
 
     const region = await prisma.region.upsert({
       where: { id },
