@@ -4,10 +4,46 @@ import { loadPrivateKey, execSsh, execSshStream } from "../lib/ssh.js";
 import { authenticateToken, isAdmin } from "../middleware/auth.js";
 import { processSSHKey } from "../lib/ppkConverter.js";
 import { regionIdError, baseIpError } from "../lib/regionValidation.js";
+import { resyncRegionFresh } from "../lib/resync.js";
 import fs from "fs";
 import path from "path";
 
 const router = Router();
+
+// Saves a region after its server was set up. Setting up a region id that already exists (a replacement server
+// for a deleted one) changes what users' config files must contain (new server key / address): keyVersion is bumped
+// so every existing config shows as outdated ("download again" on the dashboard; AJBrowser fetches a new one), and
+// the existing devices are put on the new server (resync), so a re-download is all users need.
+async function saveSetUpRegion(data, io) {
+  const existing = await prisma.region.findUnique({ where: { id: data.id } });
+  const changed = !!existing && (existing.serverPublicKey !== data.serverPublicKey || existing.endpoint !== data.endpoint);
+  const { id, ...fields } = data;
+  const region = await prisma.region.upsert({
+    where: { id },
+    update: { ...fields, ...(changed && { keyVersion: { increment: 1 } }) },
+    create: data,
+  });
+
+  if (existing) {
+    if (changed) {
+      const users = await prisma.vpnConfig.findMany({
+        where: { regionId: id, isActive: true },
+        distinct: ["userId"],
+        select: { userId: true },
+      });
+      for (const { userId } of users) {
+        io?.to(`user:${userId}`).emit("config:outdated", { regionId: id, keyVersion: region.keyVersion, reason: "server-replaced" });
+      }
+      console.log(`Region '${id}' now points at a new server (config version ${region.keyVersion}); ${users.length} user(s) told to download again`);
+    }
+    // In the background, and not joined to the resync the new server's boot report started meanwhile: that one
+    // read the old address. A fresh server may need a moment before it accepts SSH, hence the retries.
+    resyncRegionFresh(id, { reason: "setup", attempts: 5 }).catch((err) =>
+      console.error(`Resync after setting up '${id}' failed: ${err.message}`)
+    );
+  }
+  return region;
+}
 
 // POST /run-automation - SSH and setup a new server (with real-time logs)
 router.post("/run-automation", authenticateToken, isAdmin, async (req, res) => {
@@ -116,28 +152,16 @@ router.post("/run-automation", authenticateToken, isAdmin, async (req, res) => {
       // Register region with backend (from admin panel, not from droplet)
       if (serverPublicKey && publicIp) {
         try {
-          const region = await prisma.region.upsert({
-            where: { id: regionId },
-            update: {
-              name: regionId,
-              host: publicIp,
-              endpoint: `${publicIp}:51820`,
-              serverPublicKey,
-              baseIp,
-              dns: "1.1.1.1",
-              isActive: true,
-            },
-            create: {
-              id: regionId,
-              name: regionId,
-              host: publicIp,
-              endpoint: `${publicIp}:51820`,
-              serverPublicKey,
-              baseIp,
-              dns: "1.1.1.1",
-              isActive: true,
-            },
-          });
+          await saveSetUpRegion({
+            id: regionId,
+            name: regionId,
+            host: publicIp,
+            endpoint: `${publicIp}:51820`,
+            serverPublicKey,
+            baseIp,
+            dns: "1.1.1.1",
+            isActive: true,
+          }, io);
 
           console.log(`✅ Region '${regionId}' registered in database`);
 
@@ -209,28 +233,16 @@ router.post("/register-region", async (req, res) => {
     const invalid = regionIdError(id) || baseIpError(baseIp);
     if (invalid) return res.status(400).json({ error: invalid });
 
-    const region = await prisma.region.upsert({
-      where: { id },
-      update: {
-        name: name || id,
-        host,
-        endpoint,
-        serverPublicKey,
-        baseIp,
-        dns: dns || "1.1.1.1",
-        isActive: true,
-      },
-      create: {
-        id,
-        name: name || id,
-        host,
-        endpoint,
-        serverPublicKey,
-        baseIp,
-        dns: dns || "1.1.1.1",
-        isActive: true,
-      },
-    });
+    const region = await saveSetUpRegion({
+      id,
+      name: name || id,
+      host,
+      endpoint,
+      serverPublicKey,
+      baseIp,
+      dns: dns || "1.1.1.1",
+      isActive: true,
+    }, req.app.get("io"));
     
     console.log(`✅ Region '${id}' auto-registered via setup script.`);
     res.status(201).json({ success: true, region });

@@ -612,6 +612,22 @@ AdditionalBrowserArguments =
 
 ## 13. Reference: commands
 
+### Replacing a region server (VPS deleted, or moving to another provider)
+
+1. New VPS: **Ubuntu** (or Debian; the setup uses apt), public IPv4. Firewall / security group: **UDP 51820** from anywhere,
+   **TCP 22** from the backend server (and your IP). AWS: attach an **Elastic IP** before setup.
+2. Admin → **Add / Setup Region**: host = new IP, user = the VPS admin user (AWS: `ubuntu` + .pem/.ppk), **same Region ID**
+   (e.g. `canada-vpn`) and **same Base IP** (`10.80.2`) to keep every device. A different region id = a new region
+   (old devices stay on the dead one; delete it).
+3. Setup registers the new IP and key under the same id. Since 2026-12-04 it then bumps `keyVersion` (every config shows
+   "download again"; AJBrowser fetches a new one by itself) and runs a **fresh resync** (devices are put on the new server).
+   Older backends: click **Resync peers** after setup.
+4. Users: dashboard → **Download** each device again → re-import in the WireGuard app. AJBrowser: nothing to do (if it still
+   says "Waiting…", turn its VPN off and on).
+5. Check: admin **Peers** (devices on server), dashboard (Active after connecting), and the agent's backend URL:
+   `sudo grep BACKEND_URL /etc/vpnctl/agent.env` must be the live site (P15). Requires `BACKEND_URL` in `vpn-back/.env`.
+6. Keep an admin SSH key for the new server somewhere safe (AWS never shows a key pair's private key again).
+
 ### Inspect WireGuard on a VPS
 
 ```bash

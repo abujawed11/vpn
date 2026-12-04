@@ -48,6 +48,17 @@ export function resyncRegion(regionId, opts = {}) {
   return p;
 }
 
+/**
+ * Like resyncRegion, but never joins a resync that is already running: waits for it, then starts a fresh one.
+ * For when the region's address just changed (a replacement server) and a running resync may still be trying the
+ * old address.
+ */
+export async function resyncRegionFresh(regionId, opts = {}) {
+  const current = running.get(regionId);
+  if (current) await current.catch(() => {});
+  return resyncRegion(regionId, opts);
+}
+
 async function doResync(regionId, { removeOrphans = removeOrphansDefault(), reason = "manual", attempts = 1 } = {}) {
   const region = await prisma.region.findUnique({ where: { id: regionId } });
   if (!region) {
