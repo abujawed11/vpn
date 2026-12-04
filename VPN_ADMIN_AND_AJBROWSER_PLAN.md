@@ -204,6 +204,7 @@ The admin panel is served at **`vpn.abuwebdev.in`** (older docs mention `vpn.eng
 | P12 | 🟠 | **`15.156.81.55` is NOT an Elastic IP** (confirmed) → it changes if the instance is stopped/started, breaking every config and the backend's SSH access | Allocate + associate an Elastic IP, then update the region's host/endpoint and re-download configs (see Phase 5); "edit endpoint" action |
 | P13 | ℹ️ | `vpnctl_ed25519` (private SSH key) is in the repo folder | Correctly git-ignored — keep it that way |
 | P14 | 🟡 | Region `us-central1-b` uses base IP `11.10.0` — `11.0.0.0/8` is **public** address space (not private like `10.x`). Real sites in `11.10.0.0/24` become unreachable for its users | Move the region to a `10.x` subnet (requires re-issuing its configs); add validation in the region form/`remote-install.sh` to only allow `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` |
+| P15 | 🔴 | **Region agents still posted to the dead `vpn.engageswap.in`** (`/etc/vpnctl/agent.env` `BACKEND_URL`): first-handshake, expiry and region-boot resync webhooks all failed (HTTP 000), so devices stayed *Pending* and reboot recovery didn't work. Upgrade server kept the old URL because the backend had no `BACKEND_URL` | ✅ Fixed 2026-12-04: `BACKEND_URL=https://vpn.abuwebdev.in` + `APP_CONFIG_DURATION_MINUTES=0` in `vpn-back/.env`, Upgrade server re-run; monitor now gets HTTP 200. Other regions need the same Upgrade |
 
 ---
 
