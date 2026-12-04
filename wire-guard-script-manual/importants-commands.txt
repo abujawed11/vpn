@@ -4,15 +4,27 @@ cp ~/vpn-35-183-23-201.conf /mnt/d/aws
 
 ### Kali Setup
 
+#install first
 
-#copy files from local to kali
-scp -P 2222 D:\aws\vpn-*.conf kali@127.0.0.1:/home/kali/vpn-conf-files/
+sudo apt update
+sudo apt install wireguard wireguard-tools -y
+
+ssh -p 2222 kali@127.0.0.1
+password: kali
+
+#copy files from local to kali (run in windows)
+scp -P 2222 D:\aws\myvpn-ca-central.conf kali@127.0.0.1:/home/kali/vpn-conf-files/
+
+scp D:\aws\myvpn-us-miami.conf root@170.64.206.201:/home/abujawed11/vpn-conf-files/
+
+
+
 
 #check files
 ls -l ~/vpn-conf-files
 
 #Move it into WireGuard
-sudo mv ~/vpn-conf-files/vpn-*.conf /etc/wireguard/wg0.conf
+sudo mv /home/kali/vpn-conf-files/myvpn-ca-central.conf /etc/wireguard/wg1.conf
 sudo chmod 600 /etc/wireguard/wg0.conf
 
 #start vpn

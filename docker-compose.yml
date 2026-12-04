@@ -21,6 +21,7 @@ services:
   vpn-back:
     build:
       context: ./vpn-back
+    restart: unless-stopped # come back after a server reboot, like mysql
     ports:
       - "5060:5060"
     env_file:

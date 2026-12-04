@@ -7,7 +7,8 @@ export function loadPrivateKey() {
   return fs.readFileSync(p, "utf8");
 }
 
-export function execSsh({ host, username, privateKey }, command) {
+// Streaming version for real-time output
+export function execSshStream({ host, username, privateKey, password }, command, onData, onError) {
   return new Promise((resolve, reject) => {
     const conn = new Client();
     let stdout = "";
@@ -15,7 +16,87 @@ export function execSsh({ host, username, privateKey }, command) {
 
     conn
       .on("ready", () => {
-        conn.exec(command, (err, stream) => {
+        console.log(`SSH connection established to ${host}`);
+        if (onData) onData({ type: "info", message: `Connected to ${host}` });
+
+        conn.exec(command, { pty: true }, (err, stream) => {
+          if (err) {
+            conn.end();
+            return reject(err);
+          }
+
+          stream
+            .on("close", (code) => {
+              conn.end();
+              if (code === 0) {
+                if (onData) onData({ type: "success", message: "Setup completed successfully!" });
+                return resolve(stdout.trim());
+              }
+              const error = new Error(`SSH failed (code=${code}): ${stderr || stdout}`);
+              if (onError) onError(error);
+              reject(error);
+            })
+            .on("data", (d) => {
+              const output = d.toString();
+              stdout += output;
+              // Stream each line to the callback
+              if (onData) {
+                output.split('\n').forEach(line => {
+                  const trimmed = line.trim();
+                  // Filter out noisy progress lines
+                  if (trimmed &&
+                      !trimmed.match(/^Reading package lists\.\.\. \d+%$/) &&
+                      !trimmed.match(/^Building dependency tree\.\.\. \d+%$/) &&
+                      !trimmed.match(/^Reading state information\.\.\. \d+%$/) &&
+                      !trimmed.match(/^\d+% \[/) &&
+                      trimmed !== '0% [Working]' &&
+                      trimmed !== '0% [Waiting for headers]') {
+                    onData({ type: "log", message: line });
+                  }
+                });
+              }
+            })
+            .stderr.on("data", (d) => {
+              const output = d.toString();
+              stderr += output;
+              if (onData) {
+                output.split('\n').forEach(line => {
+                  if (line.trim()) {
+                    onData({ type: "error", message: line });
+                  }
+                });
+              }
+            });
+        });
+      })
+      .on("error", (err) => {
+        console.error(`SSH connection error: ${err.message}`);
+        if (onError) onError(err);
+        reject(err);
+      })
+      .connect({
+        host,
+        username,
+        privateKey,
+        password,
+        hostVerifier: () => true,
+        readyTimeout: 60000,
+        keepaliveInterval: 10000,
+        keepaliveCountMax: 3
+      });
+  });
+}
+
+export function execSsh({ host, username, privateKey, password }, command) {
+  return new Promise((resolve, reject) => {
+    const conn = new Client();
+    let stdout = "";
+    let stderr = "";
+
+    conn
+      .on("ready", () => {
+        console.log(`SSH connection established to ${host}`);
+        conn.exec(command, { pty: true }, (err, stream) => {
           if (err) {
             conn.end();
             return reject(err);
@@ -26,12 +107,33 @@ export function execSsh({ host, username, privateKey }, command) {
               if (code === 0) return resolve(stdout.trim());
               reject(new Error(`SSH failed (code=${code}): ${stderr || stdout}`));
             })
-            .on("data", (d) => (stdout += d.toString()))
-            .stderr.on("data", (d) => (stderr += d.toString()));
+            .on("data", (d) => {
+              const output = d.toString();
+              stdout += output;
+              // Log progress in real-time
+              process.stdout.write(output);
+            })
+            .stderr.on("data", (d) => {
+              const output = d.toString();
+              stderr += output;
+              process.stderr.write(output);
+            });
         });
       })
-      .on("error", reject)
+      .on("error", (err) => {
+        console.error(`SSH connection error: ${err.message}`);
+        reject(err);
+      })
       // accept hostkey for now (later we can pin it)
-      .connect({ host, username, privateKey, hostVerifier: () => true });
+      .connect({
+        host,
+        username,
+        privateKey,
+        password,
+        hostVerifier: () => true,
+        readyTimeout: 60000, // 60s timeout for initial connection
+        keepaliveInterval: 10000, // Send keepalive every 10s
+        keepaliveCountMax: 3
+      });
   });
 }

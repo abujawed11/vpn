@@ -1,5 +1,4 @@
 import express from "express";
-import { REGIONS } from "../data/regions.js";
 import { genWgKeypair } from "../lib/wgKeys.js";
 import { loadPrivateKey, execSsh } from "../lib/ssh.js";
 import { pickFreeIpFromDump } from "../lib/ipAlloc.js";
@@ -10,6 +9,48 @@ const router = express.Router();
 
 const FREE_MAX_REGIONS = parseInt(process.env.FREE_MAX_REGIONS) || 2;
 
+// Devices: a user can have several configs (peers) in the same region, one per device ("PC", "Browser", ...).
+// Configs made before devices existed are called "Default".
+const DEFAULT_DEVICE = "Default";
+const DEVICE_NAME_RE = /^[A-Za-z0-9 _.-]{1,30}$/;
+const CLIENT_TYPES = ["wireguard-app", "ajbrowser"];
+// A WireGuard public key is 32 bytes in base64 (44 chars ending in "="). Checked before it goes into a shell command.
+const WG_KEY_RE = /^[A-Za-z0-9+/]{43}=$/;
+
+// Returns the trimmed device name, DEFAULT_DEVICE when none was given, or null when it is invalid.
+function parseDeviceName(value) {
+  if (value === undefined || value === null || String(value).trim() === "") return DEFAULT_DEVICE;
+  const name = String(value).trim();
+  return DEVICE_NAME_RE.test(name) ? name : null;
+}
+
+// File name the config is downloaded as. WireGuard for Windows uses it as the tunnel name, which allows at most
+// 32 characters from [A-Za-z0-9_=+.-]. The Default device keeps the old name so existing tunnels keep their name.
+// vpn-front/src/pages/Dashboard.jsx has the same function.
+function configFileName(regionId, deviceName) {
+  const base = deviceName === DEFAULT_DEVICE ? `myvpn-${regionId}` : `myvpn-${regionId}-${deviceName}`;
+  return `${base.replace(/[^A-Za-z0-9_=+.-]/g, "-").slice(0, 32)}.conf`;
+}
+
+function sshTarget(region) {
+  return {
+    host: region.host,
+    username: process.env.SSH_USER || "vpnctl",
+    privateKey: loadPrivateKey(),
+  };
+}
+
+async function removePeerFromServer(region, publicKey) {
+  if (!WG_KEY_RE.test(publicKey)) throw new Error("Stored public key has an unexpected format");
+  await execSsh(sshTarget(region), `sudo /usr/local/bin/vpnctl-wg.sh remove-peer ${publicKey}`);
+}
+
+function sendConfigFile(res, conf, regionId, deviceName) {
+  res.setHeader("Content-Type", "text/plain");
+  res.setHeader("Content-Disposition", `attachment; filename="${configFileName(regionId, deviceName)}"`);
+  res.send(conf);
+}
+
 // Helper to calculate config status
 function getConfigStatus(config) {
   const now = new Date();
@@ -19,15 +60,27 @@ function getConfigStatus(config) {
       status: "pending",
       remainingMinutes: null,
       message: "Connect VPN to start timer",
+      isUnlimited: config.customDuration === 0,
     };
   }
 
-  if (config.expiresAt && new Date(config.expiresAt) > now) {
+  // Check if unlimited session (expiresAt is null)
+  if (!config.expiresAt) {
+    return {
+      status: "active",
+      remainingMinutes: null,
+      message: "Unlimited session",
+      isUnlimited: true,
+    };
+  }
+
+  if (new Date(config.expiresAt) > now) {
     const remaining = Math.ceil((new Date(config.expiresAt) - now) / 60000);
     return {
       status: "active",
       remainingMinutes: remaining,
       message: `${remaining} min remaining`,
+      isUnlimited: false,
     };
   }
 
@@ -35,70 +88,79 @@ function getConfigStatus(config) {
     status: "expired",
     remainingMinutes: 0,
     message: "Expired",
+    isUnlimited: false,
   };
 }
 
-// Protected route - requires JWT
+// POST /api/config - get (or create) the config of one device in one region
+// Body: { regionId, deviceName?, clientType?, customDuration?, adBlockEnabled? }
 router.post("/", authenticateToken, async (req, res) => {
   try {
-    const { regionId } = req.body;
+    const { regionId, customDuration, adBlockEnabled } = req.body; // customDuration/adBlockEnabled: admin only
     const userId = req.user.userId;
 
-    const region = REGIONS.find((r) => r.id === regionId);
+    const deviceName = parseDeviceName(req.body.deviceName);
+    if (!deviceName) {
+      return res.status(400).json({
+        error: "Device name must be 1-30 characters: letters, numbers, spaces, '_', '-' or '.'",
+      });
+    }
+
+    const clientType = req.body.clientType ?? "wireguard-app";
+    if (!CLIENT_TYPES.includes(clientType)) {
+      return res.status(400).json({ error: "Invalid clientType" });
+    }
+
+    // Load region from database
+    const region = await prisma.region.findUnique({
+      where: { id: regionId, isActive: true },
+    });
     if (!region) return res.status(400).json({ error: "Invalid regionId" });
 
-    // Get user with plan info
     const user = await prisma.user.findUnique({
       where: { id: userId },
-      select: { plan: true },
+      select: { plan: true, role: true },
     });
 
-    // Check if user already has a config for this region
-    const existingConfig = await prisma.vpnConfig.findUnique({
-      where: {
-        userId_regionId: {
-          userId,
-          regionId,
-        },
-      },
-    });
+    const deviceKey = { userId_regionId_deviceName: { userId, regionId, deviceName } };
+    const existingConfig = await prisma.vpnConfig.findUnique({ where: deviceKey });
 
     if (existingConfig && existingConfig.isActive) {
-      // Check if expired
       const status = getConfigStatus(existingConfig);
       if (status.status === "expired") {
-        // Mark as inactive so user can generate new one
+        // Mark as inactive so a new one is generated below
         await prisma.vpnConfig.update({
           where: { id: existingConfig.id },
           data: { isActive: false },
         });
       } else {
-        // Return existing config
+        // Return the existing config. It is built with the region's current server key, so downloading it again is
+        // also how an outdated config (server key rotated) gets fixed.
+        if (existingConfig.serverKeyVersion !== region.keyVersion) {
+          await prisma.vpnConfig.update({
+            where: { id: existingConfig.id },
+            data: { serverKeyVersion: region.keyVersion },
+          });
+        }
         const conf = generateConfigFile(
           existingConfig.privateKey,
           existingConfig.ip,
-          region
+          region,
+          existingConfig.adBlockEnabled
         );
-
-        res.setHeader("Content-Type", "text/plain");
-        res.setHeader(
-          "Content-Disposition",
-          `attachment; filename="myvpn-${regionId}.conf"`
-        );
-        return res.send(conf);
+        return sendConfigFile(res, conf, regionId, deviceName);
       }
     }
 
-    // Check region limit for free users
+    // Free plan: limited number of regions (any number of devices inside a region already in use)
     if (user.plan === "free") {
-      const activeConfigsCount = await prisma.vpnConfig.count({
-        where: {
-          userId,
-          isActive: true,
-        },
+      const usedRegions = await prisma.vpnConfig.findMany({
+        where: { userId, isActive: true },
+        distinct: ["regionId"],
+        select: { regionId: true },
       });
-
-      if (activeConfigsCount >= FREE_MAX_REGIONS) {
+      const alreadyUsesRegion = usedRegions.some((c) => c.regionId === regionId);
+      if (!alreadyUsesRegion && usedRegions.length >= FREE_MAX_REGIONS) {
         return res.status(403).json({
           error: `Free plan allows max ${FREE_MAX_REGIONS} regions. Upgrade to add more.`,
         });
@@ -106,67 +168,67 @@ router.post("/", authenticateToken, async (req, res) => {
     }
 
     // Generate new config
-    const username = process.env.SSH_USER || "vpnctl";
-    const privateKey = loadPrivateKey();
+    const target = sshTarget(region);
 
     // 1) client keypair
     const { priv, pub } = await genWgKeypair();
 
     // 2) dump to allocate IP
-    const dump = await execSsh(
-      { host: region.host, username, privateKey },
-      `sudo /usr/local/bin/vpnctl-wg.sh dump`
-    );
-
+    const dump = await execSsh(target, `sudo /usr/local/bin/vpnctl-wg.sh dump`);
     const ip = pickFreeIpFromDump(region.baseIp, dump);
 
     // 3) add peer on WireGuard server
-    await execSsh(
-      { host: region.host, username, privateKey },
-      `sudo /usr/local/bin/vpnctl-wg.sh add-peer ${pub} ${ip}/32`
-    );
+    await execSsh(target, `sudo /usr/local/bin/vpnctl-wg.sh add-peer ${pub} ${ip}/32`);
 
-    // 4) Save config to database
-    await prisma.vpnConfig.upsert({
-      where: {
-        userId_regionId: {
-          userId,
-          regionId,
-        },
-      },
-      update: {
-        publicKey: pub,
-        privateKey: priv,
-        ip,
-        isActive: true,
-        firstHandshakeAt: null,
-        expiresAt: null,
-      },
-      create: {
-        userId,
-        regionId,
-        publicKey: pub,
-        privateKey: priv,
-        ip,
-      },
-    });
+    // 4) Save config to database. Only admins can set custom duration and ad-blocking.
+    const isAdmin = user?.role === "admin";
+    const durationToSet = isAdmin && typeof customDuration === "number" ? customDuration : null;
+    const adBlockToSet = isAdmin && adBlockEnabled ? true : false;
 
-    // 5) return config file
-    const conf = generateConfigFile(priv, ip, region);
+    const data = {
+      publicKey: pub,
+      privateKey: priv,
+      ip,
+      clientType,
+      serverKeyVersion: region.keyVersion,
+      isActive: true,
+      firstHandshakeAt: null,
+      expiresAt: null,
+      customDuration: durationToSet,
+      adBlockEnabled: adBlockToSet,
+    };
 
-    res.setHeader("Content-Type", "text/plain");
-    res.setHeader(
-      "Content-Disposition",
-      `attachment; filename="myvpn-${regionId}.conf"`
-    );
-    res.send(conf);
+    try {
+      await prisma.vpnConfig.upsert({
+        where: deviceKey,
+        update: data,
+        create: { userId, regionId, deviceName, ...data },
+      });
+    } catch (dbError) {
+      // Don't leave a peer on the server that no config knows about
+      await removePeerFromServer(region, pub).catch((e) =>
+        console.error(`Could not roll back peer ${pub.substring(0, 8)}... on ${regionId}: ${e.message}`)
+      );
+      throw dbError;
+    }
+
+    // 5) The device's previous peer (expired or replaced) must not keep working on the server
+    if (existingConfig && existingConfig.publicKey !== pub) {
+      await removePeerFromServer(region, existingConfig.publicKey).catch((e) =>
+        console.error(`Could not remove old peer ${existingConfig.publicKey.substring(0, 8)}... on ${regionId}: ${e.message}`)
+      );
+    }
+
+    // 6) return config file
+    const conf = generateConfigFile(priv, ip, region, adBlockToSet);
+    sendConfigFile(res, conf, regionId, deviceName);
   } catch (e) {
     console.error("CONFIG ERROR:", e);
     res.status(500).json({ error: e.message });
   }
 });
 
-// Get user's active configs with status
+// Get user's active configs (devices) with status
 router.get("/my-configs", authenticateToken, async (req, res) => {
   try {
     const userId = req.user.userId;
@@ -185,22 +247,35 @@ router.get("/my-configs", authenticateToken, async (req, res) => {
       select: {
         id: true,
         regionId: true,
+        deviceName: true,
+        clientType: true,
+        serverKeyVersion: true,
         ip: true,
         createdAt: true,
         firstHandshakeAt: true,
         expiresAt: true,
+        customDuration: true,
+        adBlockEnabled: true,
       },
+      orderBy: [{ regionId: "asc" }, { deviceName: "asc" }],
     });
 
-    // Enrich with region names and status
-    const enrichedConfigs = configs.map((config) => {
-      const region = REGIONS.find((r) => r.id === config.regionId);
-      const statusInfo = getConfigStatus(config);
+    // Load all active regions
+    const regions = await prisma.region.findMany({
+      where: { isActive: true },
+      select: { id: true, name: true, keyVersion: true },
+    });
 
+    const regionMap = Object.fromEntries(regions.map((r) => [r.id, r]));
+
+    // Enrich with region names, status and whether the server key changed since the config was downloaded
+    const enrichedConfigs = configs.map((config) => {
+      const region = regionMap[config.regionId];
       return {
         ...config,
         regionName: region?.name || config.regionId,
-        ...statusInfo,
+        isOutdated: region ? config.serverKeyVersion < region.keyVersion : false,
+        ...getConfigStatus(config),
       };
     });
 
@@ -208,6 +283,7 @@ router.get("/my-configs", authenticateToken, async (req, res) => {
       configs: enrichedConfigs,
       plan: user.plan,
       maxRegions: user.plan === "free" ? FREE_MAX_REGIONS : null,
+      usedRegions: new Set(configs.map((c) => c.regionId)).size,
     });
   } catch (e) {
     console.error("GET CONFIGS ERROR:", e);
@@ -215,11 +291,53 @@ router.get("/my-configs", authenticateToken, async (req, res) => {
   }
 });
 
-function generateConfigFile(privateKey, ip, region) {
+// DELETE /api/config/:id - delete one device's config and remove its peer from the server
+// ?force=true deletes it from the database even if the server can't be reached.
+router.delete("/:id", authenticateToken, async (req, res) => {
+  try {
+    const id = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: "Invalid config id" });
+    const force = req.query.force === "true";
+    const userId = req.user.userId;
+
+    const config = await prisma.vpnConfig.findFirst({ where: { id, userId } });
+    if (!config) {
+      return res.status(404).json({ error: "Config not found" });
+    }
+
+    const region = await prisma.region.findUnique({ where: { id: config.regionId } });
+    if (region) {
+      try {
+        await removePeerFromServer(region, config.publicKey);
+      } catch (e) {
+        if (!force) {
+          return res.status(502).json({
+            error: `Could not remove the peer from ${region.name}: ${e.message}`,
+            canForce: true,
+          });
+        }
+        console.warn(`Force delete: peer ${config.publicKey.substring(0, 8)}... may still be on ${region.id}: ${e.message}`);
+      }
+    }
+
+    await prisma.vpnConfig.delete({ where: { id: config.id } });
+
+    console.log(`Config deleted: user=${userId}, region=${config.regionId}, device=${config.deviceName}`);
+    res.json({ success: true, message: "Config deleted successfully" });
+  } catch (e) {
+    console.error("DELETE CONFIG ERROR:", e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+function generateConfigFile(privateKey, ip, region, adBlockEnabled = false) {
+  // Use AdGuard DNS for ad-blocking, otherwise use region's default DNS
+  const dns = adBlockEnabled ? '94.140.14.14' : region.dns;
+
   return `[Interface]
 PrivateKey = ${privateKey}
 Address = ${ip}/32
-DNS = ${region.dns}
+DNS = ${dns}
 
 [Peer]
 PublicKey = ${region.serverPublicKey}

@@ -12,6 +12,7 @@ model User {
   email     String      @unique
   username  String      @unique
   password  String
+  role      String      @default("user") // user, admin
   plan      String      @default("free") // free, paid
   createdAt DateTime    @default(now())
   updatedAt DateTime    @updatedAt
@@ -20,10 +21,30 @@ model User {
   @@map("users")
 }
 
+model Region {
+  id              String   @id @db.VarChar(50)
+  name            String   @db.VarChar(100)
+  host            String   @db.VarChar(100)
+  endpoint        String   @db.VarChar(100)
+  serverPublicKey String   @db.Text
+  baseIp          String   @db.VarChar(20)
+  dns             String   @default("1.1.1.1") @db.VarChar(50)
+  isActive        Boolean  @default(true)
+  keyVersion      Int      @default(1) // bumped when the server key is rotated; configs with a lower serverKeyVersion are outdated
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([isActive])
+  @@map("regions")
+}
+
 model VpnConfig {
   id                Int       @id @default(autoincrement())
   userId            Int
   regionId          String
+  deviceName        String    @default("Default") @db.VarChar(50) // one peer per device, e.g. "PC", "Browser"
+  clientType        String    @default("wireguard-app") @db.VarChar(20) // wireguard-app | ajbrowser
+  serverKeyVersion  Int       @default(1) // Region.keyVersion this config was made with
   publicKey         String    @db.VarChar(255)
   privateKey        String    @db.VarChar(255)
   ip                String
@@ -31,10 +52,13 @@ model VpnConfig {
   firstHandshakeAt  DateTime?
   expiresAt         DateTime?
   isActive          Boolean   @default(true)
+  customDuration    Int?      @db.Int // Custom duration in minutes (admin only), null = use plan defaults
+  adBlockEnabled    Boolean   @default(false) // Enable DNS-based ad blocking (admin only)
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@unique([userId, regionId])
+  @@unique([userId, regionId, deviceName])
+  @@index([userId]) // keeps an index for the user foreign key independent of the unique key
   @@index([publicKey])
   @@map("vpn_configs")
 }

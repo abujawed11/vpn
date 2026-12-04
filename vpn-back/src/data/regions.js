@@ -18,4 +18,14 @@ export const REGIONS = [
     baseIp: process.env.REGION_CA_BASE_IP,
     dns: "1.1.1.1",
   },
+  {
+    id: process.env.REGION_DE_FRANKFURT_ID,
+    name: process.env.REGION_DE_FRANKFURT_NAME,
+    host: process.env.REGION_DE_FRANKFURT_HOST,
+    endpoint: process.env.REGION_DE_FRANKFURT_ENDPOINT,
+    serverPublicKey: process.env.REGION_DE_FRANKFURT_SERVER_PUBLIC_KEY,
+    baseIp: process.env.REGION_DE_FRANKFURT_BASE_IP,
+    dns: "1.1.1.1",
+  },
 ].filter(r => r.id); // Filter out undefined regions
+
