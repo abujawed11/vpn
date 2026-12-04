@@ -543,9 +543,13 @@ minimum version, audit log, 2FA
 
 ---
 
-## 11. AJBrowser side plan
+## 11. AJBrowser side plan  (built 2026-12-04 as AJBrowser Phase 7.6, awaiting manual checks)
 
-Repo: `D:\react\AJBrowser` (C#, WPF, `net10.0-windows`, `Microsoft.Web.WebView2` 1.0.4370.26).
+Repo: `C:\Users\MD ABUBAKAR\source\repos\AJBrowser` on this PC (C#, WPF, `net10.0-windows`, `Microsoft.Web.WebView2` 1.0.4370.26).
+Details, checklist and manual checks: AJBrowser `IMPLEMENTATION_PLAN.md` → Phase 7.6 and `PROGRESS.md` §6d. Steps 2–7 below
+are built; the spike (step 1) was skipped in favour of the real implementation, so the manual checks double as the spike.
+wireproxy moved to `windtf/wireproxy` (v1.1.3, ISC; Windows asset is `.tar.gz` with a SHA-256 digest). The private key
+reaches wireproxy as `PrivateKey = $AJB_WG_PRIVATE_KEY` (env var), never in a file.
 WebView2 environment is created once in `AJBrowser/Browser/BrowserEnvironment.cs` (`CreateAsync`, with
 `AreBrowserExtensionsEnabled = true`) and shared by all tabs.
 
@@ -675,7 +679,7 @@ sudo /usr/local/bin/vpnctl-wg.sh add-peer <pc-public-key> 10.80.2.2/32
 | `vpn-front/src/hooks/useSocket.js` | Socket.IO client |
 | `PROJECT_SUMMARY.md`, `PLAN.md`, `admin-setup-plan.md`, `MONETIZATION_PLAN.md`, `DOCKER_MIGRATION_STEPS.md`, `scripts/NEW_REGION_SETUP_GUIDE.md` | Earlier docs |
 
-### AJBrowser repo (`D:\react\AJBrowser`)
+### AJBrowser repo (`C:\Users\MD ABUBAKAR\source\repos\AJBrowser`)
 
 | File | Purpose |
 |---|---|
@@ -692,7 +696,7 @@ sudo /usr/local/bin/vpnctl-wg.sh add-peer <pc-public-key> 10.80.2.2/32
 - WireGuard: https://www.wireguard.com/ · quick start https://www.wireguard.com/quickstart/
 - `wg-quick(8)`: https://git.zx2c4.com/wireguard-tools/about/src/man/wg-quick.8
 - `wg(8)`: https://git.zx2c4.com/wireguard-tools/about/src/man/wg.8
-- wireproxy (WireGuard → SOCKS5/HTTP, user space): https://github.com/whyvl/wireproxy
+- wireproxy (WireGuard → SOCKS5/HTTP, user space): https://github.com/windtf/wireproxy (was whyvl/wireproxy)
 - WebView2 `CoreWebView2EnvironmentOptions.AdditionalBrowserArguments`:
   https://learn.microsoft.com/microsoft-edge/webview2/reference/winrt/microsoft_web_webview2_core/corewebview2environmentoptions
 - WebView2 browser extensions support: https://learn.microsoft.com/microsoft-edge/webview2/how-to/browser-extensions
