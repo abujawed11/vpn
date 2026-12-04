@@ -303,13 +303,43 @@ Canada (Toronto)        ● online
 6. Check: dashboard lists the existing config as device **Default**; add a test device in a region, then delete it and
    confirm with `sudo wg show` on the VPS that its peer is gone.
 
-### Phase 2 — Peer resync (automatic + button)
+### Phase 2 — Peer resync (automatic + button)  ✅ code done (branch `phase2-resync`, not deployed yet)
 
-- [ ] Backend service `resyncRegion(regionId)`: read active `VpnConfig` rows → `dump` → `add-peer` missing ones,
-  `remove-peer` peers not in DB (or only report them, configurable).
-- [ ] `POST /api/webhook/region-boot` (secret-protected) → triggers `resyncRegion`.
-- [ ] VPS: `wg-resync.service` (oneshot, `After=wg-quick@wg0.service`) calling that webhook.
-- [ ] `POST /api/admin/regions/:id/resync` + **Resync peers** button.
+- [x] Backend service `resyncRegion(regionId)` (`vpn-back/src/lib/resync.js`): active `VpnConfig` rows → `dump` →
+  `add-peer` the ones missing on the server or with the wrong IP (batched, one SSH connection per 25 commands).
+  Active configs that are already expired are skipped (wg-expiry removes them). Peers on the server that no active
+  config knows are **orphans**: reported only, removed when asked (open question 5 → report by default; button
+  "Remove orphans" or `RESYNC_REMOVE_ORPHANS=true`). Before removing, each orphan is checked in the DB again (a config
+  being created adds its peer before saving its row). Concurrent resyncs of one region share one run.
+- [x] `POST /api/webhook/region-boot` (secret-protected) → answers 202 and runs `resyncRegion` in the background
+  (retries SSH 6× every 10 s, the VPS may have just booted).
+- [x] Backend start → resyncs every active region after 15 s (covers a VPS reboot while the backend was down;
+  `RESYNC_ON_STARTUP=false` disables it).
+- [x] VPS: `wg-resync.service` (oneshot, `After=wg-quick@wg0.service`, `WantedBy=multi-user.target
+  wg-quick@wg0.service` → runs at boot **and** on every `wg-quick@wg0` restart) running `/usr/local/bin/wg-resync.sh`
+  (root-only, holds the secret; retries for ~15 min while the backend is unreachable).
+  - Existing regions: `vpn-back/src/scripts/install-resync.sh` (does not touch WireGuard or peers; with no arguments
+    reads region ID / backend URL / secret from the existing `wg-monitor.sh`).
+  - New regions: included in `remote-install.sh` (enabled only; the region is registered after the script).
+- [x] `POST /api/admin/regions/:id/resync` (`{ removeOrphans? }`) + **Resync peers** button and result window in
+  `RegionsDashboard.jsx`.
+- [x] `execSsh(..., { quiet: true })` for `dump`: its first line is the server's **private key**, which was being
+  copied into the container logs (`docker logs vpn-vpn-back-1`). Consider old logs as having contained it (P1).
+
+#### Phase 2 deploy steps
+
+1. Deploy the backend + frontend (same as Phase 1 steps 2, 4, 5; no DB migration in this phase). The startup resync
+   shows in `docker logs vpn-vpn-back-1` as `Resync canada-vpn (backend-start): ...`.
+2. On **each** region VPS (Canada, us-central1-b), as the admin user (`ubuntu`), copy the installer and run it:
+   `scp vpn-back/src/scripts/install-resync.sh ubuntu@<REGION-IP>:` then
+   `ssh ubuntu@<REGION-IP> 'sudo bash install-resync.sh'`. It ends with a test call, which should print
+   `✅ wg-resync installed and working`; check with `journalctl -u wg-resync -n 20`.
+   If it says it could not read the settings (older monitor script), pass them:
+   `sudo bash install-resync.sh <region-id> https://<backend-url> <webhook-secret>`.
+3. Admin panel → **Resync peers** on each region: expect "Server and database already match" (or orphans listed;
+   decide before pressing **Remove orphans** — e.g. a peer added by hand).
+4. Real test (when convenient; the PC tunnel drops for a moment): on the VPS `sudo systemctl restart wg-quick@wg0`
+   → within ~10–30 s `sudo wg show` lists the peers again and the PC reconnects.
 
 ### Phase 3 — New control script + Upgrade server
 
@@ -460,7 +490,8 @@ AdditionalBrowserArguments =
 3. ~~Free plan rules / Elastic IP~~ **Answered:** single user, no plans needed. `15.156.81.55` is not an Elastic IP
    (fix planned in Phase 5, P12).
 4. One account for VPN + Link Cloud, or separate?
-5. On resync, should peers present on the VPS but missing in DB be removed automatically or only reported?
+5. ~~On resync, should peers present on the VPS but missing in DB be removed automatically or only reported?~~
+   **Decided (Phase 2):** reported by default; removed with the **Remove orphans** button or `RESYNC_REMOVE_ORPHANS=true`.
 
 ---
 

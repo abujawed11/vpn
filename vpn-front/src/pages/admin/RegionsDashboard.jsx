@@ -12,6 +12,9 @@ export default function RegionsDashboard() {
   const { token, logout, user } = useAuth();
   const navigate = useNavigate();
 
+  // Resync peers: { region, loading, report, error }
+  const [resync, setResync] = useState(null);
+
   // Setup logs state
   const [setupLogs, setSetupLogs] = useState([]);
   const [setupInProgress, setSetupInProgress] = useState(false);
@@ -102,6 +105,33 @@ export default function RegionsDashboard() {
     } catch (err) {
       alert(err.message);
     }
+  }
+
+  // Puts the region's WireGuard peers back in line with the database (re-adds peers lost by a reboot).
+  // removeOrphans also removes peers on the server that no active config knows.
+  async function runResync(region, removeOrphans = false) {
+    setResync({ region, loading: true, report: null, error: "" });
+    try {
+      const res = await fetch(`${API}/api/admin/regions/${region.id}/resync`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ removeOrphans }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Resync failed");
+      setResync({ region, loading: false, report: data, error: "" });
+    } catch (err) {
+      setResync({ region, loading: false, report: null, error: err.message });
+    }
+  }
+
+  function removeOrphans() {
+    const { region, report } = resync;
+    if (!confirm(`Remove ${report.orphans.length} peer(s) from ${region.name} that no config in the database knows? They will be disconnected.`)) return;
+    runResync(region, true);
   }
 
   async function handleSubmit(e) {
@@ -325,6 +355,13 @@ export default function RegionsDashboard() {
                     </td>
                     <td className="px-6 py-4 text-right space-x-3">
                       <button
+                        onClick={() => runResync(region)}
+                        className="text-green-400 hover:text-green-300 text-sm"
+                        title="Re-add peers missing on the server (e.g. after a reboot)"
+                      >
+                        Resync peers
+                      </button>
+                      <button
                         onClick={() => openEditModal(region)}
                         className="text-blue-400 hover:text-blue-300 text-sm"
                       >
@@ -344,6 +381,108 @@ export default function RegionsDashboard() {
           </div>
         )}
       </main>
+
+      {/* Resync result */}
+      {resync && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <div className="bg-gray-800 rounded-lg max-w-2xl w-full p-6 shadow-xl border border-gray-700 max-h-[90vh] overflow-y-auto">
+            <h3 className="text-xl font-bold mb-4">Resync peers: {resync.region.name}</h3>
+
+            {resync.loading && (
+              <div className="flex items-center gap-3 text-gray-300">
+                <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                Comparing the server with the database...
+              </div>
+            )}
+
+            {resync.error && (
+              <div className="bg-red-500/20 border border-red-500 text-red-400 px-4 py-2 rounded">{resync.error}</div>
+            )}
+
+            {resync.report && (
+              <div className="space-y-4 text-sm">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  {[
+                    ["On server", resync.report.serverPeers],
+                    ["Active in DB", resync.report.activeConfigs],
+                    ["Re-added", resync.report.added.length],
+                    ["Orphans", resync.report.orphans.length],
+                  ].map(([label, value]) => (
+                    <div key={label} className="bg-gray-700/50 rounded p-3">
+                      <div className="text-gray-400 text-xs">{label}</div>
+                      <div className="text-xl font-semibold">{value}</div>
+                    </div>
+                  ))}
+                </div>
+
+                {resync.report.added.length === 0 && resync.report.orphans.length === 0 && resync.report.errors.length === 0 && (
+                  <div className="text-green-400">✅ Server and database already match.</div>
+                )}
+
+                {resync.report.added.length > 0 && (
+                  <div>
+                    <div className="font-medium mb-1 text-green-400">Re-added</div>
+                    <ul className="space-y-1 text-gray-300">
+                      {resync.report.added.map((a) => (
+                        <li key={a.publicKey} className="font-mono text-xs">
+                          {a.ip} · {a.user ?? "?"} / {a.deviceName} · {a.why === "missing" ? "was missing" : "had the wrong IP"}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {resync.report.orphans.length > 0 && (
+                  <div>
+                    <div className="font-medium mb-1 text-yellow-400">
+                      Orphans (on the server, not in the database){resync.report.removeOrphans ? "" : " - not removed"}
+                    </div>
+                    <ul className="space-y-1 text-gray-300">
+                      {resync.report.orphans.map((o) => (
+                        <li key={o.publicKey} className="font-mono text-xs break-all">
+                          {o.allowedIps.join(", ") || "no IP"} · {o.publicKey.slice(0, 12)}… ·{" "}
+                          {o.latestHandshake ? `last handshake ${new Date(o.latestHandshake * 1000).toLocaleString()}` : "never connected"}
+                          {resync.report.removed.includes(o.publicKey) && <span className="text-red-400"> · removed</span>}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {resync.report.skippedExpired > 0 && (
+                  <div className="text-gray-400">
+                    {resync.report.skippedExpired} expired config(s) skipped (the expiry service removes them).
+                  </div>
+                )}
+
+                {resync.report.errors.length > 0 && (
+                  <div className="bg-red-500/20 border border-red-500 text-red-400 px-4 py-2 rounded space-y-1">
+                    {resync.report.errors.map((e, i) => <div key={i}>{e}</div>)}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="flex gap-3 justify-end mt-6 pt-4 border-t border-gray-700">
+              {resync.report && !resync.report.removeOrphans && resync.report.orphans.length > 0 && (
+                <button
+                  onClick={removeOrphans}
+                  className="bg-red-600 hover:bg-red-700 text-white px-4 py-2 rounded transition"
+                >
+                  Remove orphans
+                </button>
+              )}
+              <button
+                onClick={() => setResync(null)}
+                disabled={resync.loading}
+                className="px-4 py-2 text-gray-300 hover:text-white transition disabled:opacity-50"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Modal */}
       {showModal && (

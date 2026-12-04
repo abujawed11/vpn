@@ -1,5 +1,6 @@
 import express from "express";
 import prisma from "../lib/prisma.js";
+import { resyncRegion } from "../lib/resync.js";
 
 const router = express.Router();
 
@@ -179,6 +180,38 @@ router.post("/expired", async (req, res) => {
     res.json({ message: "Config marked as expired" });
   } catch (err) {
     console.error("Webhook expired error:", err);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// POST /api/webhook/region-boot
+// Called by wg-resync.service on a VPN server after wg-quick@wg0 starts (boot or restart). Peers added with `wg set`
+// are lost then, so the backend adds every active peer back from the database. Answers right away; the resync runs
+// in the background (it SSHes back into the server, which may need a moment after boot).
+router.post("/region-boot", async (req, res) => {
+  try {
+    const { regionId, secret } = req.body;
+
+    if (secret !== WEBHOOK_SECRET) {
+      return res.status(401).json({ error: "Invalid webhook secret" });
+    }
+    if (!regionId) {
+      return res.status(400).json({ error: "Missing regionId" });
+    }
+
+    const region = await prisma.region.findUnique({ where: { id: regionId }, select: { id: true } });
+    if (!region) {
+      return res.status(404).json({ error: "Region not found" });
+    }
+
+    console.log(`Region boot reported: ${regionId}`);
+    resyncRegion(regionId, { reason: "region-boot", attempts: 6 }).catch((e) =>
+      console.error(`Resync ${regionId} (region-boot) failed: ${e.message}`)
+    );
+
+    res.status(202).json({ message: "Resync started" });
+  } catch (err) {
+    console.error("Webhook region-boot error:", err);
     res.status(500).json({ error: "Internal server error" });
   }
 });

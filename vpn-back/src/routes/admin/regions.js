@@ -1,5 +1,6 @@
 import { Router } from "express";
 import prisma from "../../lib/prisma.js";
+import { resyncRegion } from "../../lib/resync.js";
 
 const router = Router();
 
@@ -80,6 +81,20 @@ router.delete("/:id", async (req, res) => {
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /:id/resync - put the region's peers back in line with the database
+// Body: { removeOrphans?: boolean } - also remove peers on the server that no active config knows
+// (default: RESYNC_REMOVE_ORPHANS env, otherwise they are only reported)
+router.post("/:id/resync", async (req, res) => {
+  try {
+    const opts = { reason: "manual" };
+    if (typeof req.body?.removeOrphans === "boolean") opts.removeOrphans = req.body.removeOrphans;
+    const report = await resyncRegion(req.params.id, opts);
+    res.json(report);
+  } catch (err) {
+    res.status(err.status || 502).json({ error: err.message });
   }
 });
 

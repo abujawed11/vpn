@@ -87,7 +87,9 @@ export function execSshStream({ host, username, privateKey, password }, command,
   });
 }
 
-export function execSsh({ host, username, privateKey, password }, command) {
+// quiet: don't copy the output to the backend's console. Use it for `vpnctl-wg.sh dump`, whose first line holds the
+// server's private key, so it never ends up in the container logs.
+export function execSsh({ host, username, privateKey, password }, command, { quiet = false } = {}) {
   return new Promise((resolve, reject) => {
     const conn = new Client();
     let stdout = "";
@@ -111,12 +113,12 @@ export function execSsh({ host, username, privateKey, password }, command) {
               const output = d.toString();
               stdout += output;
               // Log progress in real-time
-              process.stdout.write(output);
+              if (!quiet) process.stdout.write(output);
             })
             .stderr.on("data", (d) => {
               const output = d.toString();
               stderr += output;
-              process.stderr.write(output);
+              if (!quiet) process.stderr.write(output);
             });
         });
       })

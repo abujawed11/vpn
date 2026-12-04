@@ -1,7 +1,8 @@
 import express from "express";
 import { genWgKeypair } from "../lib/wgKeys.js";
-import { loadPrivateKey, execSsh } from "../lib/ssh.js";
+import { execSsh } from "../lib/ssh.js";
 import { pickFreeIpFromDump } from "../lib/ipAlloc.js";
+import { sshTarget, addPeerCommand, removePeer } from "../lib/wgServer.js";
 import { authenticateToken } from "../middleware/auth.js";
 import prisma from "../lib/prisma.js";
 
@@ -14,8 +15,6 @@ const FREE_MAX_REGIONS = parseInt(process.env.FREE_MAX_REGIONS) || 2;
 const DEFAULT_DEVICE = "Default";
 const DEVICE_NAME_RE = /^[A-Za-z0-9 _.-]{1,30}$/;
 const CLIENT_TYPES = ["wireguard-app", "ajbrowser"];
-// A WireGuard public key is 32 bytes in base64 (44 chars ending in "="). Checked before it goes into a shell command.
-const WG_KEY_RE = /^[A-Za-z0-9+/]{43}=$/;
 
 // Returns the trimmed device name, DEFAULT_DEVICE when none was given, or null when it is invalid.
 function parseDeviceName(value) {
@@ -30,19 +29,6 @@ function parseDeviceName(value) {
 function configFileName(regionId, deviceName) {
   const base = deviceName === DEFAULT_DEVICE ? `myvpn-${regionId}` : `myvpn-${regionId}-${deviceName}`;
   return `${base.replace(/[^A-Za-z0-9_=+.-]/g, "-").slice(0, 32)}.conf`;
-}
-
-function sshTarget(region) {
-  return {
-    host: region.host,
-    username: process.env.SSH_USER || "vpnctl",
-    privateKey: loadPrivateKey(),
-  };
-}
-
-async function removePeerFromServer(region, publicKey) {
-  if (!WG_KEY_RE.test(publicKey)) throw new Error("Stored public key has an unexpected format");
-  await execSsh(sshTarget(region), `sudo /usr/local/bin/vpnctl-wg.sh remove-peer ${publicKey}`);
 }
 
 function sendConfigFile(res, conf, regionId, deviceName) {
@@ -174,11 +160,11 @@ router.post("/", authenticateToken, async (req, res) => {
     const { priv, pub } = await genWgKeypair();
 
     // 2) dump to allocate IP
-    const dump = await execSsh(target, `sudo /usr/local/bin/vpnctl-wg.sh dump`);
+    const dump = await execSsh(target, `sudo /usr/local/bin/vpnctl-wg.sh dump`, { quiet: true });
     const ip = pickFreeIpFromDump(region.baseIp, dump);
 
     // 3) add peer on WireGuard server
-    await execSsh(target, `sudo /usr/local/bin/vpnctl-wg.sh add-peer ${pub} ${ip}/32`);
+    await execSsh(target, addPeerCommand(pub, ip));
 
     // 4) Save config to database. Only admins can set custom duration and ad-blocking.
     const isAdmin = user?.role === "admin";
@@ -206,7 +192,7 @@ router.post("/", authenticateToken, async (req, res) => {
       });
     } catch (dbError) {
       // Don't leave a peer on the server that no config knows about
-      await removePeerFromServer(region, pub).catch((e) =>
+      await removePeer(region, pub).catch((e) =>
         console.error(`Could not roll back peer ${pub.substring(0, 8)}... on ${regionId}: ${e.message}`)
       );
       throw dbError;
@@ -214,7 +200,7 @@ router.post("/", authenticateToken, async (req, res) => {
 
     // 5) The device's previous peer (expired or replaced) must not keep working on the server
     if (existingConfig && existingConfig.publicKey !== pub) {
-      await removePeerFromServer(region, existingConfig.publicKey).catch((e) =>
+      await removePeer(region, existingConfig.publicKey).catch((e) =>
         console.error(`Could not remove old peer ${existingConfig.publicKey.substring(0, 8)}... on ${regionId}: ${e.message}`)
       );
     }
@@ -308,7 +294,7 @@ router.delete("/:id", authenticateToken, async (req, res) => {
     const region = await prisma.region.findUnique({ where: { id: config.regionId } });
     if (region) {
       try {
-        await removePeerFromServer(region, config.publicKey);
+        await removePeer(region, config.publicKey);
       } catch (e) {
         if (!force) {
           return res.status(502).json({

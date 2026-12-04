@@ -496,10 +496,53 @@ StandardError=journal
 WantedBy=multi-user.target
 SERVICE
 
+# wg-resync: after wg0 starts (boot or restart) ask the backend to re-add the peers from its database, because peers
+# added with `wg set` live only in memory. Same as install-resync.sh (used for existing regions).
+cat > /usr/local/bin/wg-resync.sh << EOF
+#!/bin/bash
+# Tells the backend that wg0 came up so it re-adds the peers from its database. Retries for ~15 minutes in case the
+# backend is down too (e.g. both servers rebooted).
+URL="${BACKEND_URL}/api/webhook/region-boot"
+BODY='{"regionId":"${REGION_ID}","secret":"${WEBHOOK_SECRET}"}'
+
+for i in \$(seq 1 60); do
+  code=\$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -X POST "\$URL" -H 'Content-Type: application/json' -d "\$BODY")
+  case "\$code" in
+    200|202) echo "Backend notified (HTTP \$code), resync started"; exit 0 ;;
+    401|404) echo "Backend rejected the request (HTTP \$code): wrong webhook secret, region not registered, or backend not updated yet"; exit 1 ;;
+  esac
+  echo "Attempt \$i: HTTP \$code, retrying in 15s"
+  sleep 15
+done
+echo "Gave up; the backend also resyncs every region when it starts, or use Resync peers in the admin panel"
+exit 1
+EOF
+# Holds the webhook secret: root only
+chmod 700 /usr/local/bin/wg-resync.sh
+
+cat > /etc/systemd/system/wg-resync.service << 'SERVICE'
+[Unit]
+Description=Ask the VPN backend to re-add WireGuard peers after wg0 starts
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/wg-resync.sh
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+# Started at boot and every time wg-quick@wg0 is (re)started
+WantedBy=multi-user.target wg-quick@wg0.service
+SERVICE
+
 log_info "Starting monitoring services..."
 systemctl daemon-reload
 systemctl enable wg-monitor wg-expiry
 systemctl restart wg-monitor wg-expiry
+# Enabled only: the region is registered in the backend after this script, so there is nothing to resync yet
+systemctl enable wg-resync
 
 log_success "Monitoring services installed and started"
 

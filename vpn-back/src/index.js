@@ -13,6 +13,7 @@ import webhookRoute from "./routes/webhook.js";
 import setupRoute from "./routes/setup.js";
 import adminRegionsRoute from "./routes/admin/regions.js";
 import { authenticateToken, isAdmin } from "./middleware/auth.js";
+import { resyncAllRegions } from "./lib/resync.js";
 
 dotenv.config();
 
@@ -83,4 +84,14 @@ app.use("/api/setup", setupRoute);
 app.use("/api/admin/regions", authenticateToken, isAdmin, adminRegionsRoute);
 
 const port = process.env.PORT || 5050;
-httpServer.listen(port, () => console.log(`vpn-back listening on :${port} with WebSocket support`));
+httpServer.listen(port, () => {
+  console.log(`vpn-back listening on :${port} with WebSocket support`);
+
+  // If a VPN server rebooted while the backend was down, its boot webhook may have given up: resync every region
+  // once at start (only adds missing peers unless RESYNC_REMOVE_ORPHANS=true). Set RESYNC_ON_STARTUP=false to skip.
+  if (process.env.RESYNC_ON_STARTUP !== "false") {
+    setTimeout(() => {
+      resyncAllRegions({ reason: "backend-start" }).catch((e) => console.error(`Startup resync failed: ${e.message}`));
+    }, 15_000);
+  }
+});
