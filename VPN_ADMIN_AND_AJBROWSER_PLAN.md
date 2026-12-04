@@ -375,12 +375,25 @@ Phase 2 and Phase 3 deploy together (the VPS side of Phase 2 is installed by the
 7. Optional: re-download the PC config to get `MTU = 1420` in it (WireGuard for Windows already picks 1420 by
    default, so this is cosmetic).
 
-### Phase 4 — Admin peers page
+### Phase 4 — Admin peers page  ✅ code done (not deployed yet)
 
-- [ ] `GET /api/admin/regions/:id/peers`: `dump` joined with `VpnConfig` + `User` (user, device, IP, handshake,
-  rx/tx, endpoint, in-DB / orphan).
-- [ ] Remove / kick peer actions.
-- [ ] **Peers** button + table in `RegionsDashboard.jsx`.
+Routes in `vpn-back/src/routes/admin/peers.js` (mounted at `/api/admin/regions`, admin only). Works on servers that
+are not upgraded yet (uses only `dump` / `remove-peer`). No DB migration.
+
+- [x] `GET /api/admin/regions/:id/peers`: `dump` joined with `VpnConfig` + `User` → per peer: user, device, client
+  type, IP, last handshake, rx/tx, endpoint, session, and a **state**: `ok`, `expired` (time up, wg-expiry removes it
+  within a minute), `inactive` (config inactive but peer still on the server), `orphan` (no config), `missing`
+  (active config not on the server → Resync). Totals: peers, traffic, count per state.
+- [x] Actions:
+  - **Expire now** (`POST …/peers/:configId/expire`): removes the peer and marks the config inactive, same as the
+    timer running out. Chosen over a "kick" that keeps the config active, because the resync would put such a peer
+    straight back. The user's dashboard refreshes (`timer:expired`); getting that device's config again makes new keys.
+  - **Delete** (`DELETE …/peers/:configId`, `?force=true` if the server is unreachable): peer + config row.
+  - **Remove** (`POST …/peers/remove` `{ publicKey }`): for orphan / inactive peers only; refused (409) for a key
+    owned by an active config.
+- [x] **Peers** button + window in `RegionsDashboard.jsx` (state badges, traffic, Refresh, Resync from inside).
+- Note: rx/tx are WireGuard counters since the interface started (reset on reboot/restart); a running data-usage
+  total needs storing samples (backlog: data usage page).
 
 ### Phase 5 — Rotate server key
 
@@ -566,7 +579,8 @@ sudo /usr/local/bin/vpnctl-wg.sh add-peer <pc-public-key> 10.80.2.2/32
 | `vpn-back/src/routes/config.js` | Config creation, `generateConfigFile`, my-configs, delete |
 | `vpn-back/src/routes/setup.js` | `run-automation` (admin SSH setup), `register-region` |
 | `vpn-back/src/routes/webhook.js` | handshake, check-expiry, expired |
-| `vpn-back/src/routes/admin/regions.js` | Admin region CRUD |
+| `vpn-back/src/routes/admin/regions.js` | Admin region CRUD, resync, status, upgrade |
+| `vpn-back/src/routes/admin/peers.js` | Admin peers page: list (server ⋈ DB), expire, delete, remove orphan |
 | `vpn-back/src/lib/ssh.js` | `execSsh`, `execSshStream` (`hostVerifier: () => true`) |
 | `vpn-back/src/lib/wgKeys.js` | `wg genkey` / `wg pubkey` |
 | `vpn-back/src/lib/ipAlloc.js` | Free IP from `dump` |

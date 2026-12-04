@@ -5,6 +5,31 @@ import { useSocket } from "../../hooks/useSocket";
 
 const API = import.meta.env.VITE_API_URL || "http://localhost:5050";
 
+function formatBytes(n) {
+  if (!n) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const i = Math.min(units.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
+  return `${(n / 1024 ** i).toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+function timeAgo(unixSeconds) {
+  if (!unixSeconds) return "never";
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - unixSeconds));
+  if (s < 60) return `${s}s ago`;
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return `${Math.floor(s / 86400)} d ago`;
+}
+
+// Peer states from GET /api/admin/regions/:id/peers
+const PEER_STATES = {
+  ok: { label: "OK", className: "bg-green-500/20 text-green-400", hint: "On the server, active config" },
+  expired: { label: "Expired", className: "bg-orange-500/20 text-orange-400", hint: "Time is up; the expiry service removes it within a minute" },
+  inactive: { label: "Inactive", className: "bg-red-500/20 text-red-400", hint: "On the server, but its config is inactive" },
+  orphan: { label: "Orphan", className: "bg-yellow-500/20 text-yellow-400", hint: "On the server, no config in the database" },
+  missing: { label: "Missing", className: "bg-blue-500/20 text-blue-300", hint: "Active config, not on the server: use Resync peers" },
+};
+
 export default function RegionsDashboard() {
   const [regions, setRegions] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -14,6 +39,9 @@ export default function RegionsDashboard() {
 
   // Resync peers: { region, loading, report, error }
   const [resync, setResync] = useState(null);
+
+  // Peers window: { region, loading, data, error, busyKey }
+  const [peersView, setPeersView] = useState(null);
 
   // Upgrade server: { region, username, password, sshKey, keyName, phase: "form"|"running"|"done"|"failed", logs, status, error }
   const [upgrade, setUpgrade] = useState(null);
@@ -144,6 +172,57 @@ export default function RegionsDashboard() {
     } catch (err) {
       setResync({ region, loading: false, report: null, error: err.message });
     }
+  }
+
+  async function loadPeers(region) {
+    setPeersView(prev => ({ region, data: prev?.region.id === region.id ? prev.data : null, loading: true, error: "", busyKey: null }));
+    try {
+      const res = await fetch(`${API}/api/admin/regions/${region.id}/peers`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Failed to load peers");
+      setPeersView(prev => prev && prev.region.id === region.id ? { ...prev, loading: false, data } : prev);
+    } catch (err) {
+      setPeersView(prev => prev && prev.region.id === region.id ? { ...prev, loading: false, error: err.message } : prev);
+    }
+  }
+
+  // kind: "expire" | "delete" | "remove"
+  async function peerAction(kind, peer) {
+    const { region } = peersView;
+    const who = peer.config ? `${peer.config.username ?? "?"} / ${peer.config.deviceName}` : peer.publicKey.slice(0, 12) + "…";
+    const questions = {
+      expire: `Expire ${who} now? It is disconnected and its config marked inactive; the user has to get the config again.`,
+      delete: `Delete ${who}? The peer is removed from the server and the config deleted.`,
+      remove: `Remove peer ${who} from ${region.name}? It is disconnected.`,
+    };
+    if (!confirm(questions[kind])) return;
+
+    const request = (force = false) => {
+      const base = `${API}/api/admin/regions/${region.id}/peers`;
+      if (kind === "expire") return fetch(`${base}/${peer.config.id}/expire`, { method: "POST", headers: { Authorization: `Bearer ${token}` } });
+      if (kind === "delete") return fetch(`${base}/${peer.config.id}${force ? "?force=true" : ""}`, { method: "DELETE", headers: { Authorization: `Bearer ${token}` } });
+      return fetch(`${base}/remove`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ publicKey: peer.publicKey }),
+      });
+    };
+
+    setPeersView(prev => ({ ...prev, busyKey: peer.publicKey, error: "" }));
+    try {
+      let res = await request();
+      let data = await res.json().catch(() => ({}));
+      if (!res.ok && data.canForce && confirm(`${data.error}\n\nDelete the config anyway? The peer may stay on the server until it is removed there.`)) {
+        res = await request(true);
+        data = await res.json().catch(() => ({}));
+      }
+      if (!res.ok) throw new Error(data.error || "Action failed");
+    } catch (err) {
+      setPeersView(prev => ({ ...prev, error: err.message }));
+    }
+    await loadPeers(region);
   }
 
   function openUpgrade(region) {
@@ -405,6 +484,13 @@ export default function RegionsDashboard() {
                     </td>
                     <td className="px-6 py-4 text-right space-x-3">
                       <button
+                        onClick={() => loadPeers(region)}
+                        className="text-purple-400 hover:text-purple-300 text-sm"
+                        title="Peers on the server, joined with the database"
+                      >
+                        Peers
+                      </button>
+                      <button
                         onClick={() => runResync(region)}
                         className="text-green-400 hover:text-green-300 text-sm"
                         title="Re-add peers missing on the server (e.g. after a reboot)"
@@ -438,6 +524,153 @@ export default function RegionsDashboard() {
           </div>
         )}
       </main>
+
+      {/* Peers */}
+      {peersView && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <div className="bg-gray-800 rounded-lg max-w-6xl w-full p-6 shadow-xl border border-gray-700 max-h-[90vh] flex flex-col">
+            <div className="flex justify-between items-center mb-4 gap-4 flex-wrap">
+              <h3 className="text-xl font-bold">Peers: {peersView.region.name}</h3>
+              <div className="flex gap-3 text-sm">
+                <button
+                  onClick={() => runResync(peersView.region)}
+                  className="text-green-400 hover:text-green-300"
+                >
+                  Resync peers
+                </button>
+                <button
+                  onClick={() => loadPeers(peersView.region)}
+                  disabled={peersView.loading}
+                  className="text-blue-400 hover:text-blue-300 disabled:opacity-50"
+                >
+                  {peersView.loading ? "Loading..." : "Refresh"}
+                </button>
+              </div>
+            </div>
+
+            {peersView.error && (
+              <div className="bg-red-500/20 border border-red-500 text-red-400 px-4 py-2 rounded mb-3 text-sm">{peersView.error}</div>
+            )}
+
+            {peersView.data && (
+              <>
+                <div className="flex flex-wrap gap-3 mb-4 text-sm">
+                  <div className="bg-gray-700/50 rounded px-3 py-2">
+                    <span className="text-gray-400">On server </span>
+                    <span className="font-semibold">{peersView.data.totals.onServer}</span>
+                  </div>
+                  <div className="bg-gray-700/50 rounded px-3 py-2" title="Since the WireGuard interface last started">
+                    <span className="text-gray-400">Traffic </span>
+                    <span className="font-semibold">
+                      ↓ {formatBytes(peersView.data.totals.tx)} · ↑ {formatBytes(peersView.data.totals.rx)}
+                    </span>
+                  </div>
+                  {Object.entries(peersView.data.totals.byState).map(([state, n]) => (
+                    <div key={state} className={`rounded px-3 py-2 ${PEER_STATES[state]?.className ?? ""}`} title={PEER_STATES[state]?.hint}>
+                      {PEER_STATES[state]?.label ?? state} {n}
+                    </div>
+                  ))}
+                </div>
+
+                <div className="overflow-auto flex-1">
+                  {peersView.data.peers.length === 0 ? (
+                    <div className="text-center text-gray-400 py-8">No peers on this server and no active configs.</div>
+                  ) : (
+                    <table className="w-full text-left text-sm border-collapse">
+                      <thead className="sticky top-0 bg-gray-800">
+                        <tr className="text-gray-400 border-b border-gray-700">
+                          <th className="py-2 pr-3 font-medium">State</th>
+                          <th className="py-2 pr-3 font-medium">User / device</th>
+                          <th className="py-2 pr-3 font-medium">IP</th>
+                          <th className="py-2 pr-3 font-medium">Last handshake</th>
+                          <th className="py-2 pr-3 font-medium" title="User's download / upload since the interface started">↓ / ↑</th>
+                          <th className="py-2 pr-3 font-medium">Endpoint</th>
+                          <th className="py-2 pr-3 font-medium">Session</th>
+                          <th className="py-2 font-medium text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-700/60">
+                        {peersView.data.peers.map((p) => {
+                          const st = PEER_STATES[p.state] ?? { label: p.state, className: "" };
+                          const c = p.config;
+                          const busy = peersView.busyKey === p.publicKey;
+                          return (
+                            <tr key={`${p.publicKey}-${p.state}`} className={busy ? "opacity-50" : ""}>
+                              <td className="py-2 pr-3">
+                                <span className={`px-2 py-0.5 text-xs rounded ${st.className}`} title={st.hint}>{st.label}</span>
+                              </td>
+                              <td className="py-2 pr-3">
+                                {c ? (
+                                  <>
+                                    <div className="font-medium">{c.username ?? "?"}</div>
+                                    <div className="text-xs text-gray-400">
+                                      {c.deviceName}{c.clientType === "ajbrowser" ? " · AJBrowser" : ""}
+                                    </div>
+                                  </>
+                                ) : (
+                                  <span className="font-mono text-xs text-gray-400" title={p.publicKey}>{p.publicKey.slice(0, 12)}…</span>
+                                )}
+                              </td>
+                              <td className="py-2 pr-3 font-mono text-xs">{c?.ip ?? p.allowedIps.join(", ")}</td>
+                              <td className="py-2 pr-3 text-gray-300" title={p.latestHandshake ? new Date(p.latestHandshake * 1000).toLocaleString() : ""}>
+                                {p.onServer ? timeAgo(p.latestHandshake) : "—"}
+                              </td>
+                              <td className="py-2 pr-3 text-gray-300 whitespace-nowrap">
+                                {p.onServer ? `${formatBytes(p.tx)} / ${formatBytes(p.rx)}` : "—"}
+                              </td>
+                              <td className="py-2 pr-3 font-mono text-xs text-gray-400">{p.endpoint ?? "—"}</td>
+                              <td className="py-2 pr-3 text-xs text-gray-400">
+                                {!c || !c.isActive ? "—"
+                                  : !c.firstHandshakeAt ? "not started"
+                                  : !c.expiresAt ? "unlimited"
+                                  : new Date(c.expiresAt) > new Date() ? `until ${new Date(c.expiresAt).toLocaleTimeString()}`
+                                  : "expired"}
+                              </td>
+                              <td className="py-2 text-right whitespace-nowrap space-x-3">
+                                {c && c.isActive && p.onServer && (
+                                  <button disabled={busy} onClick={() => peerAction("expire", p)} className="text-orange-400 hover:text-orange-300 disabled:opacity-50">
+                                    Expire now
+                                  </button>
+                                )}
+                                {c && c.isActive && (
+                                  <button disabled={busy} onClick={() => peerAction("delete", p)} className="text-red-400 hover:text-red-300 disabled:opacity-50">
+                                    Delete
+                                  </button>
+                                )}
+                                {(!c || !c.isActive) && p.onServer && (
+                                  <button disabled={busy} onClick={() => peerAction("remove", p)} className="text-yellow-400 hover:text-yellow-300 disabled:opacity-50">
+                                    Remove
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+                <div className="text-xs text-gray-500 mt-2">
+                  Checked {new Date(peersView.data.checkedAt).toLocaleTimeString()}. Traffic counters restart when WireGuard restarts.
+                </div>
+              </>
+            )}
+
+            {!peersView.data && peersView.loading && (
+              <div className="flex items-center gap-3 text-gray-300 py-6">
+                <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                Reading the server...
+              </div>
+            )}
+
+            <div className="flex justify-end mt-4 pt-4 border-t border-gray-700">
+              <button onClick={() => setPeersView(null)} className="px-4 py-2 text-gray-300 hover:text-white transition">
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Upgrade server */}
       {upgrade && (
@@ -636,7 +869,10 @@ export default function RegionsDashboard() {
                 </button>
               )}
               <button
-                onClick={() => setResync(null)}
+                onClick={() => {
+                  setResync(null);
+                  if (peersView) loadPeers(peersView.region);
+                }}
                 disabled={resync.loading}
                 className="px-4 py-2 text-gray-300 hover:text-white transition disabled:opacity-50"
               >

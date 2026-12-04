@@ -12,6 +12,7 @@ import authRoute from "./routes/auth.js";
 import webhookRoute from "./routes/webhook.js";
 import setupRoute from "./routes/setup.js";
 import adminRegionsRoute from "./routes/admin/regions.js";
+import adminPeersRoute from "./routes/admin/peers.js";
 import { authenticateToken, isAdmin } from "./middleware/auth.js";
 import { resyncAllRegions } from "./lib/resync.js";
 
@@ -82,6 +83,7 @@ app.use("/api/config", configRoute);
 app.use("/api/webhook", webhookRoute);
 app.use("/api/setup", setupRoute);
 app.use("/api/admin/regions", authenticateToken, isAdmin, adminRegionsRoute);
+app.use("/api/admin/regions", authenticateToken, isAdmin, adminPeersRoute); // /:id/peers...
 
 const port = process.env.PORT || 5050;
 httpServer.listen(port, () => {
