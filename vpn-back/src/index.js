@@ -13,6 +13,8 @@ import webhookRoute from "./routes/webhook.js";
 import setupRoute from "./routes/setup.js";
 import adminRegionsRoute from "./routes/admin/regions.js";
 import adminPeersRoute from "./routes/admin/peers.js";
+import adminAppTokensRoute from "./routes/admin/appTokens.js";
+import appRoute from "./routes/app.js";
 import { authenticateToken, isAdmin } from "./middleware/auth.js";
 import { resyncAllRegions } from "./lib/resync.js";
 
@@ -59,6 +61,13 @@ io.on("connection", (socket) => {
 // Make io available to routes
 app.set("io", io);
 
+// Behind a reverse proxy (nginx), set TRUST_PROXY (e.g. "1" or "loopback") so req.ip is the client's address
+// (shown for app sign-ins) instead of the proxy's.
+if (process.env.TRUST_PROXY) {
+  const v = process.env.TRUST_PROXY;
+  app.set("trust proxy", /^\d+$/.test(v) ? Number(v) : v === "true" ? true : v);
+}
+
 app.use(morgan("dev"));
 
 // CORS configuration
@@ -84,6 +93,8 @@ app.use("/api/webhook", webhookRoute);
 app.use("/api/setup", setupRoute);
 app.use("/api/admin/regions", authenticateToken, isAdmin, adminRegionsRoute);
 app.use("/api/admin/regions", authenticateToken, isAdmin, adminPeersRoute); // /:id/peers...
+app.use("/api/admin/app-tokens", authenticateToken, isAdmin, adminAppTokensRoute);
+app.use("/api/app", appRoute); // AJBrowser; own app-token auth inside
 
 const port = process.env.PORT || 5050;
 httpServer.listen(port, () => {

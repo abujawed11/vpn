@@ -456,15 +456,49 @@ The PC tunnel is down from step 2 until step 6.
 - Note: `npm audit` on `vpn-front` reports existing high-severity advisories in vite, react-router, socket.io-client
   (ws / socket.io-parser), rollup, postcss — not from `qrcode`. Worth an `npm audit fix` / upgrade pass (backlog).
 
-### Phase 7 — AJBrowser connection (VPN backend side)
+### Phase 7 — AJBrowser connection (VPN backend side)  ✅ code done (not deployed yet)
 
-- [ ] **App tokens:** `POST /api/auth/device-login` → long-lived device token (hashed in DB); table `AppToken`
-  (user, device, last used, IP, revoked). Admin list + **Revoke**.
-- [ ] `GET /api/app/regions`, `POST /api/app/config` (creates/returns the `Browser` device config for a region).
-- [ ] Per-client switch (allow WireGuard app / AJBrowser per plan or user).
-- [ ] Minimum AJBrowser version (`GET /api/app/info` → "please update").
-- [ ] Default region for the browser; browser-only policy (region switching, ad-block DNS, kill switch).
-- [ ] Decide whether to share one account with Link Cloud (see open questions).
+- [x] **App tokens** (`lib/appTokens.js`, table `app_tokens` / model `AppToken`): `POST /api/auth/device-login`
+  → random 256-bit token `ajb_…`, shown once, stored as SHA-256 hash (+ 12-char prefix for lists), with label
+  (computer name), app version, created, last used (time + IP, written at most once a minute), revoked.
+  App tokens only work on `/api/app/*`; the web JWT does not work there and vice versa.
+- [x] Each app token gets its **own VPN device**: `Browser`, `Browser 2`, … — never a name another live app token
+  uses or one of the user's own dashboard devices (e.g. `PC`), so two installs never share a key and the app can't
+  take over a device. `VpnConfig.appTokenId` records which token made a config.
+- [x] **Revoke** removes the token **and its VPN configs** (peers off the servers, configs inactive; resync won't
+  add them back) — otherwise a lost laptop's stored WireGuard key would keep working. User: dashboard
+  **Connected Apps → Sign out** (`GET/DELETE /api/auth/app-tokens[/:id]`); app itself: `POST /api/app/sign-out`;
+  admin (all users): `GET/DELETE /api/admin/app-tokens[/:id]` (API only, no admin UI yet).
+- [x] `GET /api/app/regions`, `POST /api/app/config`, `GET /api/app/me`, `GET /api/app/info` (contract below).
+- [x] Minimum version: `APP_MIN_VERSION` → 426 on sign-in and on every `/api/app` call with an older
+  `X-App-Version`; `/api/app/info` also says `updateAvailable` (`APP_LATEST_VERSION`, `APP_DOWNLOAD_URL`).
+- [x] Default region `APP_DEFAULT_REGION`; app session length `APP_CONFIG_DURATION_MINUTES` (set `0` for unlimited,
+  else the user's plan default applies and the browser VPN expires like any device).
+- [x] `TRUST_PROXY` env (behind nginx) so "last used from" shows the real IP.
+- [x] Refactor: config create/return logic moved from `routes/config.js` to `lib/deviceConfig.js`
+  (`getOrCreateDeviceConfig`), shared by the dashboard and the app (behaviour unchanged; admin options still
+  checked against the role in the database).
+- [x] Schema: new table + nullable column → applied by `prisma db push` on container start, no manual migration.
+- Not done (single user, deprioritized): per-client allow switch, kill-switch/ad-block policy from the server,
+  Link Cloud shared account (open question 4), sign-in rate limiting (also missing on `/api/auth/login`; backlog).
+
+#### API contract for AJBrowser
+
+All JSON. After sign-in send `Authorization: Bearer <token>` and `X-App-Version: <version>`.
+
+| Call | Body / query | Answer |
+|---|---|---|
+| `GET /api/app/info?version=1.0.0` | — (no token) | `{ minVersion, latestVersion, downloadUrl, updateRequired, updateAvailable }` |
+| `POST /api/auth/device-login` | `{ username, password, clientType: "ajbrowser", label, appVersion }` | 201 `{ token, tokenId, deviceName, user }` · 401 bad login · 426 too old |
+| `GET /api/app/me` | — | `{ user: { username }, deviceName, label, configs: [{ regionId, regionName, ip, isOutdated, status, remainingMinutes, isUnlimited }] }` |
+| `GET /api/app/regions` | — | `{ regions: [{ id, name }], defaultRegionId }` |
+| `POST /api/app/config` | `{ regionId }` | `{ regionId, regionName, deviceName, ip, keyVersion, created, config, status, remainingMinutes, isUnlimited }` — `config` is the full WireGuard `.conf` text for wireproxy |
+| `POST /api/app/sign-out` | — | `{ success, configsRemoved }` |
+
+Errors: `{ error }` with 400 (bad region), 401 (no/revoked token → sign in again), 403 (plan limit), 426 (update;
+`minVersion`), 500. App behaviour to build: call `/api/app/config` when the VPN is switched on or the region changes,
+again when `status` is `expired` (new keys, restart wireproxy) or `isOutdated` (server key rotated), and treat 401 as
+"signed out".
 
 ### Phase 8+ — Backlog
 
@@ -547,7 +581,8 @@ AdditionalBrowserArguments =
 4. Environment recreate on toggle; toolbar VPN button with status (off / connecting / Canada ●).
 5. Route `HttpClient`s through the proxy.
 6. Leak protection + "check my IP" page.
-7. Phase 7 integration: "Sign in to VPN" (device token) → region list → auto-fetch Browser config.
+7. Phase 7 integration: "Sign in to VPN" (device token) → region list → auto-fetch Browser config (API contract in
+   Phase 7 above).
 
 ### wireproxy notes
 
@@ -630,6 +665,10 @@ sudo /usr/local/bin/vpnctl-wg.sh add-peer <pc-public-key> 10.80.2.2/32
 | `vpn-back/src/scripts/upgrade.sh` | Control script, agent services, MTU on a region (Upgrade server; safe on live servers) |
 | `vpn-back/src/lib/wgServer.js` | vpnctl commands over SSH: dump parsing, add/remove peer, status |
 | `vpn-back/src/lib/resync.js` | Peer resync (DB → server) |
+| `vpn-back/src/lib/deviceConfig.js` | Get/create a device config (dashboard + app), config file template |
+| `vpn-back/src/lib/appTokens.js` | App tokens: create, check (middleware), revoke (+ configs) |
+| `vpn-back/src/routes/app.js` | AJBrowser API (`/api/app`) |
+| `vpn-back/src/routes/admin/appTokens.js` | Admin list / revoke of app sign-ins |
 | `scripts/setup-vpn-region.sh`, `scripts/ec2-vpn-setup.sh`, `scripts/install-monitor.sh`, `scripts/wg-*.sh` | Older/manual setup + monitor/expiry scripts |
 | `vpn-front/src/pages/admin/RegionsDashboard.jsx` | Admin regions UI |
 | `vpn-front/src/pages/Dashboard.jsx` | User dashboard: devices per region, add device, download / QR / delete, live status |

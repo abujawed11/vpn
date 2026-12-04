@@ -69,6 +69,7 @@ export default function Dashboard() {
   const [addingIn, setAddingIn] = useState(null); // region id with the "+ Add device" field open
   const [addName, setAddName] = useState("");
   const [qr, setQr] = useState(null); // { title, dataUrl }
+  const [appTokens, setAppTokens] = useState([]); // AJBrowser sign-ins
 
   const { user, token, logout } = useAuth();
 
@@ -114,6 +115,8 @@ export default function Dashboard() {
     // Poll every 5 seconds for timer updates (less frequent now with WebSocket)
     const interval = setInterval(fetchMyConfigs, 5000);
 
+    fetchAppTokens();
+
     // Last seen / online come from the servers (cached there for ~20 s): poll less often
     fetchDeviceStatus();
     const statusInterval = setInterval(fetchDeviceStatus, 30000);
@@ -122,6 +125,37 @@ export default function Dashboard() {
       clearInterval(statusInterval);
     };
   }, [token]);
+
+  async function fetchAppTokens() {
+    try {
+      const res = await fetch(`${API}/api/auth/app-tokens`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) setAppTokens(await res.json());
+    } catch (err) {
+      console.error("Failed to fetch app sign-ins:", err);
+    }
+  }
+
+  async function revokeApp(t) {
+    const name = t.label ? `${t.label} (${t.deviceName})` : t.deviceName;
+    if (!confirm(`Sign out ${name}? Its VPN configs are removed too, so it disconnects right away.`)) return;
+    setError("");
+    try {
+      const res = await fetch(`${API}/api/auth/app-tokens/${t.id}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Failed to sign out the app");
+      if (data.errors?.length) setError(`Signed out, but: ${data.errors.join("; ")}`);
+    } catch (e) {
+      setError(e.message);
+    }
+    fetchAppTokens();
+    fetchMyConfigs();
+    fetchDeviceStatus();
+  }
 
   async function fetchDeviceStatus() {
     try {
@@ -697,6 +731,51 @@ export default function Dashboard() {
             </div>
           )}
         </div>
+
+        {/* Connected apps (AJBrowser sign-ins) */}
+        {appTokens.length > 0 && (
+          <div className="bg-gray-800 rounded-lg p-6 mt-8">
+            <h2 className="text-lg font-semibold text-white mb-1">Connected Apps</h2>
+            <p className="text-sm text-gray-400 mb-4">
+              Apps signed in to your account. Signing one out also removes its VPN configs (use it for a lost device).
+            </p>
+            <div className="space-y-2">
+              {appTokens.filter((t) => !t.revokedAt).map((t) => (
+                <div key={t.id} className="bg-gray-700 rounded-lg p-3 flex justify-between items-center gap-4">
+                  <div className="min-w-0">
+                    <div className="text-white font-medium">
+                      🌐 {t.clientType === "ajbrowser" ? "AJBrowser" : t.clientType}
+                      {t.label && <span className="text-gray-300 font-normal"> · {t.label}</span>}
+                    </div>
+                    <div className="text-xs text-gray-400 flex flex-wrap gap-x-3">
+                      <span>device "{t.deviceName}"</span>
+                      {t.appVersion && <span>v{t.appVersion}</span>}
+                      <span>signed in {new Date(t.createdAt).toLocaleDateString()}</span>
+                      <span>
+                        last used {t.lastUsedAt ? timeAgo(new Date(t.lastUsedAt).getTime() / 1000) : "never"}
+                        {t.lastUsedIp ? ` from ${t.lastUsedIp}` : ""}
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => revokeApp(t)}
+                    className="text-red-400 hover:text-red-300 text-sm shrink-0"
+                  >
+                    Sign out
+                  </button>
+                </div>
+              ))}
+              {appTokens.every((t) => t.revokedAt) && (
+                <p className="text-sm text-gray-400">No apps signed in.</p>
+              )}
+              {appTokens.some((t) => t.revokedAt) && (
+                <p className="text-xs text-gray-500">
+                  {appTokens.filter((t) => t.revokedAt).length} signed-out app(s) not shown.
+                </p>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* QR code for the WireGuard mobile app */}
         {qr && (

@@ -17,6 +17,7 @@ model User {
   createdAt DateTime    @default(now())
   updatedAt DateTime    @updatedAt
   configs   VpnConfig[]
+  appTokens AppToken[]
 
   @@map("users")
 }
@@ -54,11 +55,35 @@ model VpnConfig {
   isActive          Boolean   @default(true)
   customDuration    Int?      @db.Int // Custom duration in minutes (admin only), null = use plan defaults
   adBlockEnabled    Boolean   @default(false) // Enable DNS-based ad blocking (admin only)
+  appTokenId        Int?      // app token (e.g. AJBrowser) that created it; revoking the token removes the config
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([userId, regionId, deviceName])
   @@index([userId]) // keeps an index for the user foreign key independent of the unique key
   @@index([publicKey])
+  @@index([appTokenId])
   @@map("vpn_configs")
+}
+
+// Long-lived sign-in of an app such as AJBrowser (POST /api/auth/device-login). Only a SHA-256 hash of the token
+// is stored. Each token has its own VPN device name ("Browser", "Browser 2", ...) so two installs never share keys.
+model AppToken {
+  id          Int       @id @default(autoincrement())
+  userId      Int
+  tokenHash   String    @unique @db.Char(64) // sha256 hex of the token
+  tokenPrefix String    @db.VarChar(12) // first characters, to recognise a token in lists
+  clientType  String    @db.VarChar(20) // ajbrowser
+  deviceName  String    @db.VarChar(50) // VPN device name used for this app's configs
+  label       String?   @db.VarChar(100) // what the app called itself, e.g. its computer name
+  appVersion  String?   @db.VarChar(30)
+  createdAt   DateTime  @default(now())
+  lastUsedAt  DateTime?
+  lastUsedIp  String?   @db.VarChar(64)
+  revokedAt   DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("app_tokens")
 }
