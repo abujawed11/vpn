@@ -10,6 +10,10 @@ VPN application and servers, the problems found, the corrected advice, and the f
 > ⚠️ **Secrets rule for this file:** never paste a WireGuard `PrivateKey`, SSH private key, `.env` value or webhook secret
 > here. Public keys and public IPs are fine.
 
+> **Usage context (confirmed 2026-12-04):** the VPN application is used **only by the owner** (one admin account).
+> There are no other users and no free/paid plans in practice. Plan limits, user management and monetization items are
+> therefore **deprioritized** (kept in the backlog only in case the app is opened to others later).
+
 ---
 
 ## Table of contents
@@ -197,7 +201,7 @@ The admin panel is served at **`vpn.abuwebdev.in`** (older docs mention `vpn.eng
 | P9 | 🟡 | WireGuard client private keys stored in plain text in MySQL | Encrypt at rest (backlog) |
 | P10 | 🟡 | `mysql` image is unpinned (`mysql` = latest) → a pull could jump major versions | Pin e.g. `mysql:8.4` (Phase 1) |
 | P11 | 🟡 | AWS egress is billed (~$0.09/GB beyond 100 GB/month free); 34 GiB already used by one peer | Data usage page (backlog) |
-| P12 | 🟡 | If `15.156.81.55` is not an Elastic IP, it changes on stop/start | Check / attach Elastic IP; "edit endpoint" action |
+| P12 | 🟠 | **`15.156.81.55` is NOT an Elastic IP** (confirmed) → it changes if the instance is stopped/started, breaking every config and the backend's SSH access | Allocate + associate an Elastic IP, then update the region's host/endpoint and re-download configs (see Phase 5); "edit endpoint" action |
 | P13 | ℹ️ | `vpnctl_ed25519` (private SSH key) is in the repo folder | Correctly git-ignored — keep it that way |
 | P14 | 🟡 | Region `us-central1-b` uses base IP `11.10.0` — `11.0.0.0/8` is **public** address space (not private like `10.x`). Real sites in `11.10.0.0/24` become unreachable for its users | Move the region to a `10.x` subnet (requires re-issuing its configs); add validation in the region form/`remote-install.sh` to only allow `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` |
 
@@ -266,7 +270,7 @@ Canada (Toronto)        ● online
     prepare a SQL migration if not.
 - [ ] Add `configVersion` / `serverKeyVersion` to detect outdated configs (used in Phase 5).
 - [ ] `POST /api/config` takes `deviceName`; `GET /my-configs` and `DELETE` work per device.
-- [ ] Per-plan device limits (`FREE_MAX_REGIONS` stays; add `FREE_MAX_DEVICES_PER_REGION`).
+- [ ] ~~Per-plan device limits~~ — not needed (single user). Leave existing `FREE_MAX_REGIONS` logic as is.
 - [ ] `docker-compose.yml`: `restart: unless-stopped` on `vpn-back`; pin `mysql` version.
 
 ### Phase 2 — Peer resync (automatic + button)
@@ -305,6 +309,13 @@ Canada (Toronto)        ● online
   Socket.IO.
 - [ ] Button with type-to-confirm.
 - [ ] **Rotate the leaked Canada key** (P1), then re-download the PC config.
+- [ ] **Do the Elastic IP switch at the same time** (P12) so configs are re-downloaded only once:
+  AWS console → EC2 → Elastic IPs → Allocate → Associate with the Canada instance → admin panel **Edit** region
+  `canada-vpn` (host + endpoint = new IP) → rotate key → re-download PC config. Also check the security group still
+  allows UDP 51820 and SSH from the backend server.
+  - Cost note: AWS bills every public IPv4 (~$0.005/hour ≈ $3.6/month) whether auto-assigned or Elastic, so an
+    Elastic IP attached to a running instance costs about the same as now. An Elastic IP **not** attached to a running
+    instance is still billed — release it if the server is ever removed.
 
 ### Phase 6 — User dashboard devices view
 
@@ -356,9 +367,10 @@ See [section 10](#10-extra-admin-actions-backlog).
 - Backend status (version, uptime, DB, WebSocket clients) · MySQL backup (download + nightly; currently none) ·
   announcements banner (dashboard + AJBrowser)
 
-### Priority
-1. Phases 1–6 · 2. App tokens + per-client switch · 3. Health + data usage · 4. Users/plans/suspend ·
-5. Audit log, host-key pinning, backups
+### Priority (single-user setup)
+1. Phases 1–6 · 2. App tokens (revoke a lost device) · 3. Health + data usage (AWS/GCP bandwidth cost) ·
+4. Backups, host-key pinning · 5. Only if the app is opened to others: users/plans/suspend, per-client switch,
+minimum version, audit log, 2FA
 
 ---
 
@@ -415,10 +427,10 @@ AdditionalBrowserArguments =
 1. ~~Is the Canada server registered?~~ **Answered:** yes, `canada-vpn`, active (see section 5). The second region
    `us-central1-b` also needs the Phase 3 upgrade (resync, MTU) and P14 fix.
 2. Where exactly is the Compose project on `srv991231`? (run the `docker inspect` command above)
-3. Is `15.156.81.55` an Elastic IP?
-4. Free plan rules for devices: how many devices per region? Is the AJBrowser VPN free or paid-only?
-5. One account for VPN + Link Cloud, or separate?
-6. On resync, should peers present on the VPS but missing in DB be removed automatically or only reported?
+3. ~~Free plan rules / Elastic IP~~ **Answered:** single user, no plans needed. `15.156.81.55` is not an Elastic IP
+   (fix planned in Phase 5, P12).
+4. One account for VPN + Link Cloud, or separate?
+5. On resync, should peers present on the VPS but missing in DB be removed automatically or only reported?
 
 ---
 
