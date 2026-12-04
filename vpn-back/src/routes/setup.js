@@ -3,6 +3,7 @@ import prisma from "../lib/prisma.js";
 import { loadPrivateKey, execSsh, execSshStream } from "../lib/ssh.js";
 import { authenticateToken, isAdmin } from "../middleware/auth.js";
 import { processSSHKey } from "../lib/ppkConverter.js";
+import { regionIdError, baseIpError } from "../lib/regionValidation.js";
 import fs from "fs";
 import path from "path";
 
@@ -10,12 +11,17 @@ const router = Router();
 
 // POST /run-automation - SSH and setup a new server (with real-time logs)
 router.post("/run-automation", authenticateToken, isAdmin, async (req, res) => {
-  const { host, username, password, sshKey, baseIp, regionId } = req.body;
+  const { host, username, password, sshKey } = req.body;
+  const baseIp = typeof req.body.baseIp === "string" ? req.body.baseIp.trim() : req.body.baseIp;
+  const regionId = typeof req.body.regionId === "string" ? req.body.regionId.trim() : req.body.regionId;
   const userId = req.user.userId;
 
   if (!host || !username || !baseIp || !regionId) {
     return res.status(400).json({ error: "Missing required fields (host, username, baseIp, regionId)" });
   }
+  // These go into a shell command on the new server, so they must be plain values
+  const invalid = regionIdError(regionId) || baseIpError(baseIp);
+  if (invalid) return res.status(400).json({ error: invalid });
 
   try {
     let privateKey = null;
@@ -200,6 +206,8 @@ router.post("/register-region", async (req, res) => {
     if (!id || !host || !endpoint || !serverPublicKey || !baseIp) {
       return res.status(400).json({ error: "Missing required fields" });
     }
+    const invalid = regionIdError(id) || baseIpError(baseIp);
+    if (invalid) return res.status(400).json({ error: invalid });
 
     const region = await prisma.region.upsert({
       where: { id },

@@ -139,17 +139,18 @@ export default function RegionsDashboard() {
   }
 
   async function handleDelete(id) {
-    if (!confirm("Are you sure you want to delete this region? This cannot be undone.")) return;
-    
+    if (!confirm(`Delete region "${id.trim()}"? Its VPN configs are deleted too, and devices using it stop working. This cannot be undone.`)) return;
+
     try {
-      const res = await fetch(`${API}/api/admin/regions/${id}`, {
+      const res = await fetch(`${API}/api/admin/regions/${encodeURIComponent(id)}`, {
         method: "DELETE",
         headers: {
           Authorization: `Bearer ${token}`,
         },
       });
-      
-      if (!res.ok) throw new Error("Failed to delete region");
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Failed to delete region (HTTP ${res.status})`);
       fetchRegions();
     } catch (err) {
       alert(err.message);
@@ -161,7 +162,7 @@ export default function RegionsDashboard() {
   async function runResync(region, removeOrphans = false) {
     setResync({ region, loading: true, report: null, error: "" });
     try {
-      const res = await fetch(`${API}/api/admin/regions/${region.id}/resync`, {
+      const res = await fetch(`${API}/api/admin/regions/${encodeURIComponent(region.id)}/resync`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -180,7 +181,7 @@ export default function RegionsDashboard() {
   async function loadPeers(region) {
     setPeersView(prev => ({ region, data: prev?.region.id === region.id ? prev.data : null, loading: true, error: "", busyKey: null }));
     try {
-      const res = await fetch(`${API}/api/admin/regions/${region.id}/peers`, {
+      const res = await fetch(`${API}/api/admin/regions/${encodeURIComponent(region.id)}/peers`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json().catch(() => ({}));
@@ -203,7 +204,7 @@ export default function RegionsDashboard() {
     if (!confirm(questions[kind])) return;
 
     const request = (force = false) => {
-      const base = `${API}/api/admin/regions/${region.id}/peers`;
+      const base = `${API}/api/admin/regions/${encodeURIComponent(region.id)}/peers`;
       if (kind === "expire") return fetch(`${base}/${peer.config.id}/expire`, { method: "POST", headers: { Authorization: `Bearer ${token}` } });
       if (kind === "delete") return fetch(`${base}/${peer.config.id}${force ? "?force=true" : ""}`, { method: "DELETE", headers: { Authorization: `Bearer ${token}` } });
       return fetch(`${base}/remove`, {
@@ -233,7 +234,7 @@ export default function RegionsDashboard() {
     const { region, confirm: typed } = rotate;
     setRotate(prev => ({ ...prev, phase: "running", error: "" }));
     try {
-      const res = await fetch(`${API}/api/admin/regions/${region.id}/rotate-key`, {
+      const res = await fetch(`${API}/api/admin/regions/${encodeURIComponent(region.id)}/rotate-key`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify({ confirm: typed }),
@@ -264,7 +265,7 @@ export default function RegionsDashboard() {
     const { region, username, password, sshKey } = upgrade;
     setUpgrade(prev => ({ ...prev, phase: "running", logs: [], error: "", status: null }));
     try {
-      const res = await fetch(`${API}/api/admin/regions/${region.id}/upgrade`, {
+      const res = await fetch(`${API}/api/admin/regions/${encodeURIComponent(region.id)}/upgrade`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -295,7 +296,7 @@ export default function RegionsDashboard() {
 
     try {
       const url = editingRegion 
-        ? `${API}/api/admin/regions/${editingRegion.id}`
+        ? `${API}/api/admin/regions/${encodeURIComponent(editingRegion.id)}`
         : `${API}/api/admin/regions`;
       
       const method = editingRegion ? "PUT" : "POST";

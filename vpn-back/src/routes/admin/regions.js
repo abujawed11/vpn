@@ -1,6 +1,7 @@
 import { Router } from "express";
 import prisma from "../../lib/prisma.js";
 import { resyncRegion } from "../../lib/resync.js";
+import { regionIdError, baseIpError } from "../../lib/regionValidation.js";
 import { getStatus, sshTarget, WG_KEY_RE } from "../../lib/wgServer.js";
 import { loadPrivateKey, execSsh, execSshStream } from "../../lib/ssh.js";
 import { processSSHKey } from "../../lib/ppkConverter.js";
@@ -41,12 +42,15 @@ router.get("/", async (req, res) => {
 // POST / - Create a new region
 router.post("/", async (req, res) => {
   try {
-    const { id, name, host, endpoint, serverPublicKey, baseIp, dns, isActive } = req.body;
-    
+    const { name, host, endpoint, serverPublicKey, baseIp, dns, isActive } = req.body;
+    const id = typeof req.body.id === "string" ? req.body.id.trim() : req.body.id;
+
     // Basic validation
     if (!id || !name || !host || !endpoint || !serverPublicKey || !baseIp) {
       return res.status(400).json({ error: "Missing required fields" });
     }
+    const invalid = regionIdError(id) || baseIpError(String(baseIp).trim());
+    if (invalid) return res.status(400).json({ error: invalid });
 
     const region = await prisma.region.create({
       data: { 
@@ -113,14 +117,22 @@ router.put("/:id", async (req, res) => {
   }
 });
 
-// DELETE /:id - Delete a region
+// DELETE /:id - Delete a region and its configs (they can't work without it). Peers stay on the VPN server; delete
+// the region when the server itself is gone or about to be.
 router.delete("/:id", async (req, res) => {
   try {
     const { id } = req.params;
-    await prisma.region.delete({
-      where: { id },
-    });
-    res.json({ success: true });
+    if (busy.has(id)) return res.status(409).json({ error: `A ${busy.get(id)} of this region is running; try again after it` });
+
+    const region = await prisma.region.findUnique({ where: { id } });
+    if (!region) return res.status(404).json({ error: `Region "${id}" not found` });
+
+    const [{ count: configsDeleted }] = await prisma.$transaction([
+      prisma.vpnConfig.deleteMany({ where: { regionId: id } }),
+      prisma.region.delete({ where: { id } }),
+    ]);
+    console.log(`Region ${JSON.stringify(id)} deleted with ${configsDeleted} config(s)`);
+    res.json({ success: true, configsDeleted });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
