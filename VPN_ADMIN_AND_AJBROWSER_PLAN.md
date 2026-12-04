@@ -199,7 +199,7 @@ The admin panel is served at **`vpn.abuwebdev.in`** (older docs mention `vpn.eng
 | P7 | 🟠 | Re-running `remote-install.sh` rewrites `wg0.conf` and restarts WireGuard (drops peers) → not usable as an "upgrade" | Separate upgrade script (Phase 3) |
 | P8 | 🟡 | `ssh.js` uses `hostVerifier: () => true` (accepts any server) | Pin host keys (backlog) |
 | P9 | 🟡 | WireGuard client private keys stored in plain text in MySQL | Encrypt at rest (backlog) |
-| P10 | 🟡 | `mysql` image is unpinned (`mysql` = latest) → a pull could jump major versions | Pin e.g. `mysql:8.4` (Phase 1) |
+| P10 | 🟡 | `mysql` image is unpinned (`mysql` = latest) → a pull could jump major versions | Pin to the **currently running** version (never downgrade) (Phase 1) |
 | P11 | 🟡 | AWS egress is billed (~$0.09/GB beyond 100 GB/month free); 34 GiB already used by one peer | Data usage page (backlog) |
 | P12 | 🟠 | **`15.156.81.55` is NOT an Elastic IP** (confirmed) → it changes if the instance is stopped/started, breaking every config and the backend's SSH access | Allocate + associate an Elastic IP, then update the region's host/endpoint and re-download configs (see Phase 5); "edit endpoint" action |
 | P13 | ℹ️ | `vpnctl_ed25519` (private SSH key) is in the repo folder | Correctly git-ignored — keep it that way |
@@ -262,16 +262,46 @@ Canada (Toronto)        ● online
 
 ## 9. Build plan (phases)
 
-### Phase 1 — Database devices + deployment fixes
+### Phase 1 — Database devices + deployment fixes  ✅ code done (branch `phase1-devices`, not deployed yet)
 
-- [ ] Add `deviceName` (and `clientType`: `wireguard-app | ajbrowser`) to `VpnConfig`.
-- [ ] Change unique key to `@@unique([userId, regionId, deviceName])`; existing rows get `deviceName = "Default"`.
-  - Note: `prisma db push` runs on container start — check it can apply the unique-key change without data loss;
-    prepare a SQL migration if not.
-- [ ] Add `configVersion` / `serverKeyVersion` to detect outdated configs (used in Phase 5).
-- [ ] `POST /api/config` takes `deviceName`; `GET /my-configs` and `DELETE` work per device.
-- [ ] ~~Per-plan device limits~~ — not needed (single user). Leave existing `FREE_MAX_REGIONS` logic as is.
-- [ ] `docker-compose.yml`: `restart: unless-stopped` on `vpn-back`; pin `mysql` version.
+- [x] Add `deviceName` (default `"Default"`), `clientType` (`wireguard-app | ajbrowser`) and `serverKeyVersion` to
+  `VpnConfig`; `keyVersion` to `Region`.
+- [x] Unique key changed to `@@unique([userId, regionId, deviceName])`, plus `@@index([userId])` for the foreign key.
+  - `prisma db push` would drop the old unique index first (MySQL refuses: the user foreign key needs it) and stops
+    on the unique-constraint warning, which would crash the container (`set -e` in the entrypoint). So the change ships
+    as a manual migration: `vpn-back/prisma/migrations/add_devices.sql` (safe order, Prisma's index names).
+- [x] `POST /api/config` takes `deviceName` + `clientType`; returns the existing config of that device or makes a new
+  one. Re-downloading updates `serverKeyVersion` (that is how outdated configs get fixed after a key rotation).
+- [x] Free-plan limit now counts **distinct regions** (any number of devices in a region already used).
+- [x] When a device's config is replaced (expired → regenerated), its **old peer is removed** from the server
+  (previously it could stay on the server forever). If saving to the DB fails, the new peer is rolled back.
+- [x] `GET /my-configs` returns `deviceName`, `clientType`, `isOutdated`, `usedRegions`.
+- [x] `DELETE /api/config/:id` (was `/:regionId`) **removes the peer from the server** (previously only the DB row was
+  deleted and the peer kept working). If the server can't be reached it returns 502; `?force=true` deletes anyway.
+- [x] Download file name: `myvpn-<region>.conf` for Default (existing tunnel names unchanged),
+  `myvpn-<region>-<device>.conf` otherwise (max 32 chars, WireGuard tunnel-name rules).
+- [x] Dashboard: Device field, device badge per config, delete by id with "delete anyway" fallback, outdated banner.
+- [x] Fixed: `/api/webhook/handshake` crashed (`expiresAt.toISOString()` on null) for **unlimited** sessions after
+  saving the handshake → 500 to `wg-monitor`.
+- [x] `docker-compose.yml`: `restart: unless-stopped` on `vpn-back`.
+- [ ] Pin the MySQL image — **only to the version already running** (check with
+  `docker exec vpn-mysql mysql --version`). ⚠️ Earlier advice said `mysql:8.4`: if the server runs 9.x that would be a
+  downgrade, which MySQL does not support and could break the database.
+- ~~Per-plan device limits~~ — not needed (single user).
+
+#### Phase 1 deploy steps (on `srv991231`)
+
+1. Back up the database:
+   `docker exec vpn-mysql sh -c 'mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" vpn_db' > vpn_db-backup-$(date +%F).sql`
+2. `cd <compose folder> && git pull` (after merging/pushing `phase1-devices`).
+3. Apply the migration **before** rebuilding:
+   `docker exec -i vpn-mysql sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" vpn_db' < vpn-back/prisma/migrations/add_devices.sql`
+4. `docker compose build vpn-back && docker compose up -d` → `docker logs vpn-vpn-back-1 -f` should show
+   "The database is already in sync with the Prisma schema".
+5. Rebuild/redeploy the frontend (`vpn-front`, `npm run build`) — the new backend's DELETE route is not compatible with
+   the old dashboard, so deploy both together.
+6. Check: dashboard lists the existing config as device **Default**; add a test device in a region, then delete it and
+   confirm with `sudo wg show` on the VPS that its peer is gone.
 
 ### Phase 2 — Peer resync (automatic + button)
 

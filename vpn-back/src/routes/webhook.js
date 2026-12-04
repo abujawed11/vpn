@@ -69,7 +69,7 @@ router.post("/handshake", async (req, res) => {
       },
     });
 
-    console.log(`Handshake tracked: ${publicKey.substring(0, 8)}... expires at ${expiresAt.toISOString()}`);
+    console.log(`Handshake tracked: ${publicKey.substring(0, 8)}... expires at ${expiresAt ? expiresAt.toISOString() : "never (unlimited)"}`);
 
     // Emit WebSocket event to user
     const io = req.app.get("io");
@@ -77,14 +77,14 @@ router.post("/handshake", async (req, res) => {
       io.to(`user:${config.userId}`).emit("timer:started", {
         configId: config.id,
         regionId,
-        expiresAt: expiresAt.toISOString(),
+        expiresAt: expiresAt ? expiresAt.toISOString() : null,
         sessionMinutes,
       });
     }
 
     res.json({
       message: "Handshake tracked",
-      expiresAt: expiresAt.toISOString(),
+      expiresAt: expiresAt ? expiresAt.toISOString() : null,
       sessionMinutes,
     });
   } catch (err) {

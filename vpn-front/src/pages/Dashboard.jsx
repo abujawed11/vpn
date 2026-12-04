@@ -5,13 +5,25 @@ import { Link } from "react-router-dom";
 
 const API = import.meta.env.VITE_API_URL || "http://localhost:5050";
 
+const DEFAULT_DEVICE = "Default";
+const DEVICE_NAME_RE = /^[A-Za-z0-9 _.-]{1,30}$/;
+
+// Same as configFileName in vpn-back/src/routes/config.js. WireGuard for Windows uses the file name as the tunnel name
+// (max 32 chars of [A-Za-z0-9_=+.-]); the Default device keeps the old name.
+function configFileName(regionId, deviceName) {
+  const base = deviceName === DEFAULT_DEVICE ? `myvpn-${regionId}` : `myvpn-${regionId}-${deviceName}`;
+  return `${base.replace(/[^A-Za-z0-9_=+.-]/g, "-").slice(0, 32)}.conf`;
+}
+
 export default function Dashboard() {
   const [regions, setRegions] = useState([]);
   const [regionId, setRegionId] = useState("");
+  const [deviceName, setDeviceName] = useState("PC");
   const [loading, setLoading] = useState(false);
   const [myConfigs, setMyConfigs] = useState([]);
   const [userPlan, setUserPlan] = useState("free");
   const [maxRegions, setMaxRegions] = useState(2);
+  const [usedRegions, setUsedRegions] = useState(0);
   const [error, setError] = useState("");
   const [wsConnected, setWsConnected] = useState(false);
   const [customDuration, setCustomDuration] = useState(null); // null = use plan default
@@ -71,19 +83,24 @@ export default function Dashboard() {
         setMyConfigs(data.configs || []);
         setUserPlan(data.plan || "free");
         setMaxRegions(data.maxRegions || 2);
+        setUsedRegions(data.usedRegions ?? 0);
       }
     } catch (err) {
       console.error("Failed to fetch configs:", err);
     }
   }
 
-  async function downloadConfig(selectedRegionId = regionId) {
+  async function downloadConfig(selectedRegionId = regionId, selectedDevice = deviceName.trim()) {
     if (!selectedRegionId) return;
+    if (!DEVICE_NAME_RE.test(selectedDevice)) {
+      setError("Device name must be 1-30 characters: letters, numbers, spaces, '_', '-' or '.'");
+      return;
+    }
     setLoading(true);
     setError("");
 
     try {
-      const payload = { regionId: selectedRegionId };
+      const payload = { regionId: selectedRegionId, deviceName: selectedDevice };
 
       // Add custom duration if admin has selected one
       if (user?.role === 'admin' && customDuration !== null) {
@@ -114,7 +131,7 @@ export default function Dashboard() {
 
       const a = document.createElement("a");
       a.href = url;
-      a.download = `myvpn-${selectedRegionId}.conf`;
+      a.download = configFileName(selectedRegionId, selectedDevice);
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -130,8 +147,9 @@ export default function Dashboard() {
     }
   }
 
-  async function deleteConfig(regionId, regionName) {
-    if (!confirm(`Delete config for ${regionName}? This cannot be undone.`)) {
+  async function deleteConfig(config) {
+    const label = `${config.deviceName} (${config.regionName})`;
+    if (!confirm(`Delete ${label}? Its config stops working right away. This cannot be undone.`)) {
       return;
     }
 
@@ -139,12 +157,28 @@ export default function Dashboard() {
     setError("");
 
     try {
-      const res = await fetch(`${API}/api/config/${regionId}`, {
-        method: "DELETE",
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      });
+      const send = (force) =>
+        fetch(`${API}/api/config/${config.id}${force ? "?force=true" : ""}`, {
+          method: "DELETE",
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        });
+
+      let res = await send(false);
+
+      // The server couldn't be reached to remove the peer: offer to delete it from the list anyway
+      if (res.status === 502) {
+        const err = await res.json();
+        if (
+          err.canForce &&
+          confirm(`${err.error}\n\nDelete ${label} from the list anyway? The peer may keep working on the server until it is removed there.`)
+        ) {
+          res = await send(true);
+        } else {
+          throw new Error(err.error || "Failed to delete config");
+        }
+      }
 
       if (!res.ok) {
         const err = await res.json();
@@ -246,7 +280,7 @@ export default function Dashboard() {
             </h2>
             {userPlan === "free" && (
               <span className="text-sm text-gray-400">
-                {myConfigs.length}/{maxRegions} regions used
+                {usedRegions}/{maxRegions} regions used
               </span>
             )}
           </div>
@@ -266,6 +300,17 @@ export default function Dashboard() {
                     </option>
                   ))}
                 </select>
+              </div>
+              <div className="flex-1">
+                <label className="block text-gray-300 mb-2">Device</label>
+                <input
+                  type="text"
+                  value={deviceName}
+                  onChange={(e) => setDeviceName(e.target.value)}
+                  maxLength={30}
+                  placeholder="PC, Phone, Browser..."
+                  className="w-full px-4 py-2 bg-gray-700 border border-gray-600 rounded text-white focus:outline-none focus:border-blue-500"
+                />
               </div>
               {user?.role === 'admin' && (
                 <div className="flex-1">
@@ -321,7 +366,8 @@ export default function Dashboard() {
 
           <p className="text-gray-400 text-sm mt-4">
             Download the config file and import it into the WireGuard app.
-            Timer starts when you connect.
+            Use a different device name for each device: one config can't be
+            used on two devices at the same time. Timer starts when you connect.
           </p>
         </div>
 
@@ -348,6 +394,9 @@ export default function Dashboard() {
                         <span className="text-white font-medium">
                           {config.regionName}
                         </span>
+                        <span className="px-2 py-1 text-xs rounded bg-gray-600 text-gray-200">
+                          {config.clientType === "ajbrowser" ? "🌐" : "💻"} {config.deviceName}
+                        </span>
                         {getStatusBadge(config.status)}
                         {config.adBlockEnabled && (
                           <span className="px-2 py-1 text-xs rounded bg-purple-500/20 text-purple-400 flex items-center gap-1">
@@ -361,14 +410,14 @@ export default function Dashboard() {
                     </div>
                     <div className="flex gap-3">
                       <button
-                        onClick={() => downloadConfig(config.regionId)}
+                        onClick={() => downloadConfig(config.regionId, config.deviceName)}
                         disabled={loading}
                         className="text-blue-400 hover:text-blue-300 text-sm transition disabled:opacity-50"
                       >
                         Download
                       </button>
                       <button
-                        onClick={() => deleteConfig(config.regionId, config.regionName)}
+                        onClick={() => deleteConfig(config)}
                         disabled={loading}
                         className="text-red-400 hover:text-red-300 text-sm transition disabled:opacity-50"
                       >
@@ -376,6 +425,13 @@ export default function Dashboard() {
                       </button>
                     </div>
                   </div>
+
+                  {config.isOutdated && (
+                    <div className="mt-3 px-3 py-2 rounded bg-orange-500/20 border border-orange-500/40 text-orange-300 text-sm">
+                      ⚠️ The server's key changed. Download this config again and
+                      re-import it, or this device won't connect.
+                    </div>
+                  )}
 
                   {/* Status Message */}
                   <div className="mt-3 pt-3 border-t border-gray-600">
