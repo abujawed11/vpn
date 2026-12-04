@@ -243,7 +243,7 @@ Principle: anything that protects users must be **automatic**; buttons are for d
 | **Peers** | Table: user, device, IP, last handshake, data used, endpoint; **Remove** per peer | Read-only except Remove |
 | **Resync peers** | Manual fallback for the automatic resync | Safe any time |
 | **Upgrade server** | Pushes latest `vpnctl-wg.sh` + services, fixes MTU; uses the admin `ubuntu` SSH login / `.ppk` once | Live log output |
-| **Rotate server key** | New key without disconnecting anyone; DB updated; users told to re-download | ⚠️ Type region name to confirm |
+| **Rotate server key** | New key, no WireGuard restart; DB updated; users told to re-download. Devices still using the old server key disconnect at their next handshake (~2–3 min) until they re-download | ⚠️ Type region id to confirm |
 | **Disable / Enable** | Already exists (`isActive`) | — |
 
 ### User dashboard (`vpn-front/src/pages/Dashboard.jsx`) → devices
@@ -395,21 +395,47 @@ are not upgraded yet (uses only `dump` / `remove-peer`). No DB migration.
 - Note: rx/tx are WireGuard counters since the interface started (reset on reboot/restart); a running data-usage
   total needs storing samples (backlog: data usage page).
 
-### Phase 5 — Rotate server key
+### Phase 5 — Rotate server key  ✅ code done (not deployed yet; the rotation itself is still to do)
 
-- [ ] `vpnctl-wg.sh rotate-key`: `wg genkey` → write `server.key`/`server.pub` → `wg set wg0 private-key
-  /etc/wireguard/server.key` (live, no restart) → update `PrivateKey` line in `wg0.conf` → print new public key.
-- [ ] `POST /api/admin/regions/:id/rotate-key`: run it, save `serverPublicKey`, bump key version, notify users via
-  Socket.IO.
-- [ ] Button with type-to-confirm.
-- [ ] **Rotate the leaked Canada key** (P1), then re-download the PC config.
-- [ ] **Do the Elastic IP switch at the same time** (P12) so configs are re-downloaded only once:
-  AWS console → EC2 → Elastic IPs → Allocate → Associate with the Canada instance → admin panel **Edit** region
-  `canada-vpn` (host + endpoint = new IP) → rotate key → re-download PC config. Also check the security group still
-  allows UDP 51820 and SSH from the backend server.
-  - Cost note: AWS bills every public IPv4 (~$0.005/hour ≈ $3.6/month) whether auto-assigned or Elastic, so an
-    Elastic IP attached to a running instance costs about the same as now. An Elastic IP **not** attached to a running
-    instance is still billed — release it if the server is ever removed.
+- [x] `vpnctl-wg.sh rotate-key` (in control script v2, Phase 3): `wg genkey` → `wg set wg0 private-key` (live, no
+  restart) → `server.key`/`server.pub` and the `PrivateKey` line in `wg0.conf` updated (old ones kept as `*.old`) →
+  prints `PUBLIC_KEY=…`.
+- [x] `POST /api/admin/regions/:id/rotate-key` (`{ confirm: "<region id>" }`), in `routes/admin/regions.js`:
+  1. Refuses unless the server runs control script **v2** (else "Upgrade server first") **and** the server's
+     current public key equals `regions.serverPublicKey` (if they already differ, fix that first with Edit).
+  2. Rotates, saves the new `serverPublicKey`, bumps `keyVersion`, emits `config:outdated` to every user with an
+     active config in the region (their dashboard refreshes and shows the "download again" banner).
+  3. If saving fails after the server already rotated, the answer and the backend log carry the new public key to
+     paste in Edit.
+  - One upgrade / rotation per region at a time (shared lock; Edit is refused while one runs).
+- [x] **Rotate key** button with type-the-region-id confirm; shows old/new key and how many users were told.
+- [x] **Edit region** now bumps `keyVersion` (configs outdated + users told) when the server public key, endpoint or
+  DNS changes — needed for the Elastic IP switch. The form sends only changed fields, so a form opened before a
+  rotation can't write the old key back. A pasted key must be a valid WireGuard key.
+- ⚠️ Correction to earlier notes: rotation does **not** keep users connected. WireGuard isn't restarted, but devices
+  holding the old server public key fail their next handshake (~2–3 min) until they re-download.
+- [ ] **Rotate the leaked Canada key** (P1) together with the **Elastic IP switch** (P12), so the PC config is
+  re-downloaded only once — steps below.
+
+#### Phase 5 run steps (Canada: Elastic IP + key rotation)
+
+Prerequisites: Phases 2–4 deployed and **Upgrade server** done on `canada-vpn` (status shows script v2).
+The PC tunnel is down from step 2 until step 6.
+
+1. AWS console → EC2 → **Elastic IPs** → *Allocate Elastic IP address* → select it → *Associate* → the Canada
+   instance. (The old `15.156.81.55` is released right away and stops working.)
+2. Check the instance's security group still allows **UDP 51820** from anywhere and **TCP 22** from `srv991231`.
+3. Admin panel → **Edit** `canada-vpn`: Host = new IP, Endpoint = `<new IP>:51820` → Save (configs marked outdated).
+4. **Peers** on `canada-vpn` loads → the backend reaches the new IP.
+5. **Rotate key** → type `canada-vpn` → note the new public key.
+6. User dashboard → **Download** the PC config again → in WireGuard for Windows remove the old `myvpn-canada-vpn`
+   tunnel and import the new file (same name) → Activate. Check: `sudo wg show` on the VPS shows a fresh handshake;
+   whatismyip shows the new Elastic IP.
+7. Optional: `us-central1-b` — rotate only if its key was ever exposed (not known). On GCP, check whether its
+   external IP is static (VPC network → IP addresses → *Reserve*), same reason as P12.
+- Cost note: AWS bills every public IPv4 (~$0.005/hour ≈ $3.6/month) whether auto-assigned or Elastic, so an
+  Elastic IP attached to a running instance costs about the same as now. An Elastic IP **not** attached to a running
+  instance is still billed — release it if the server is ever removed.
 
 ### Phase 6 — User dashboard devices view
 
@@ -451,7 +477,7 @@ See [section 10](#10-extra-admin-actions-backlog).
 - Region capacity (max 253 peers per /24; hide when full)
 - Maintenance mode (hide from new users, banner for existing, safe reboot → auto resync)
 - Reboot / restart WireGuard button (with resync after)
-- Edit endpoint / IP (marks configs outdated)
+- ~~Edit endpoint / IP (marks configs outdated)~~ done in Phase 5 (Edit bumps the config version)
 
 ### Security
 - ⭐ Rotate server key (Phase 5) · pin SSH host keys (replace `hostVerifier: () => true`) · audit log · admin 2FA ·

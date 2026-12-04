@@ -51,6 +51,10 @@ export default function Dashboard() {
       // Refresh configs to show expired status
       fetchMyConfigs();
     },
+    onConfigOutdated: () => {
+      // Server key / endpoint changed: refresh to show the "download again" banner
+      fetchMyConfigs();
+    },
   });
 
   useEffect(() => {
@@ -428,7 +432,7 @@ export default function Dashboard() {
 
                   {config.isOutdated && (
                     <div className="mt-3 px-3 py-2 rounded bg-orange-500/20 border border-orange-500/40 text-orange-300 text-sm">
-                      ⚠️ The server's key changed. Download this config again and
+                      ⚠️ The server's key or address changed. Download this config again and
                       re-import it, or this device won't connect.
                     </div>
                   )}

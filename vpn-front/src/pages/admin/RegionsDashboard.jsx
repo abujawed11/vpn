@@ -40,6 +40,9 @@ export default function RegionsDashboard() {
   // Resync peers: { region, loading, report, error }
   const [resync, setResync] = useState(null);
 
+  // Rotate server key: { region, confirm, phase: "form"|"running"|"done"|"failed", result, error }
+  const [rotate, setRotate] = useState(null);
+
   // Peers window: { region, loading, data, error, busyKey }
   const [peersView, setPeersView] = useState(null);
 
@@ -225,6 +228,25 @@ export default function RegionsDashboard() {
     await loadPeers(region);
   }
 
+  async function startRotate(e) {
+    e.preventDefault();
+    const { region, confirm: typed } = rotate;
+    setRotate(prev => ({ ...prev, phase: "running", error: "" }));
+    try {
+      const res = await fetch(`${API}/api/admin/regions/${region.id}/rotate-key`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ confirm: typed }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Key rotation failed");
+      setRotate(prev => ({ ...prev, phase: "done", result: data }));
+    } catch (err) {
+      setRotate(prev => ({ ...prev, phase: "failed", error: err.message }));
+    }
+    fetchRegions(); // the region's key changed (or may have): never keep editing a stale copy
+  }
+
   function openUpgrade(region) {
     setUpgrade({ region, username: "ubuntu", password: "", sshKey: null, keyName: "", phase: "form", logs: [], status: null, error: "" });
   }
@@ -278,18 +300,29 @@ export default function RegionsDashboard() {
       
       const method = editingRegion ? "PUT" : "POST";
 
+      // Editing: send only the fields that changed, so a form opened before a key rotation can't put the old
+      // server key back.
+      let body = formData;
+      if (editingRegion) {
+        const fields = ["name", "host", "endpoint", "serverPublicKey", "baseIp", "dns", "isActive"];
+        body = Object.fromEntries(fields.filter((f) => formData[f] !== editingRegion[f]).map((f) => [f, formData[f]]));
+      }
+
       const res = await fetch(url, {
         method,
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify(formData),
+        body: JSON.stringify(body),
       });
 
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const data = await res.json();
         throw new Error(data.error || "Failed to save region");
+      }
+      if (data.configsOutdated) {
+        alert(`Saved. Configs for this region are now marked outdated: users (${data.usersNotified}) must download them again.`);
       }
 
       setShowModal(false);
@@ -505,6 +538,13 @@ export default function RegionsDashboard() {
                         Upgrade server
                       </button>
                       <button
+                        onClick={() => setRotate({ region, confirm: "", phase: "form", result: null, error: "" })}
+                        className="text-red-400 hover:text-red-300 text-sm"
+                        title="New WireGuard server key; every device in this region must download its config again"
+                      >
+                        Rotate key
+                      </button>
+                      <button
                         onClick={() => openEditModal(region)}
                         className="text-blue-400 hover:text-blue-300 text-sm"
                       >
@@ -668,6 +708,90 @@ export default function RegionsDashboard() {
                 Close
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Rotate server key */}
+      {rotate && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <div className="bg-gray-800 rounded-lg max-w-xl w-full p-6 shadow-xl border border-red-700/60 max-h-[90vh] overflow-y-auto">
+            <h3 className="text-xl font-bold mb-4">Rotate server key: {rotate.region.name}</h3>
+
+            {(rotate.phase === "form" || rotate.phase === "running") && (
+              <form onSubmit={startRotate} className="space-y-4 text-sm">
+                <div className="bg-red-500/10 border border-red-500/40 rounded p-3 text-gray-200 space-y-2">
+                  <p>The server gets a new WireGuard key. WireGuard is not restarted, but:</p>
+                  <ul className="list-disc pl-5 space-y-1">
+                    <li><b>Every device in this region disconnects</b> within ~2–3 minutes (at its next handshake).</li>
+                    <li>Each device must <b>download its config again</b> and re-import it; the dashboard shows a banner.</li>
+                    <li>Needs the upgraded control script (Upgrade server first).</li>
+                  </ul>
+                </div>
+                <div>
+                  <label className="block text-gray-400 mb-1">
+                    Type <span className="font-mono text-white">{rotate.region.id}</span> to confirm
+                  </label>
+                  <input
+                    className="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 font-mono"
+                    value={rotate.confirm}
+                    onChange={(e) => setRotate(prev => ({ ...prev, confirm: e.target.value }))}
+                    disabled={rotate.phase === "running"}
+                    autoFocus
+                  />
+                </div>
+                <div className="flex gap-3 justify-end pt-4 border-t border-gray-700">
+                  <button
+                    type="button"
+                    onClick={() => setRotate(null)}
+                    disabled={rotate.phase === "running"}
+                    className="px-4 py-2 text-gray-300 hover:text-white transition disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={rotate.confirm !== rotate.region.id || rotate.phase === "running"}
+                    className="bg-red-600 hover:bg-red-700 text-white px-6 py-2 rounded transition disabled:opacity-40 flex items-center gap-2"
+                  >
+                    {rotate.phase === "running" && (
+                      <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                    )}
+                    Rotate key
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {rotate.phase === "done" && rotate.result && (
+              <div className="space-y-3 text-sm">
+                <div className="text-green-400">✅ Key rotated (config version {rotate.result.keyVersion}).</div>
+                <div>
+                  <div className="text-gray-400 text-xs">Old public key</div>
+                  <div className="font-mono text-xs break-all text-gray-500 line-through">{rotate.result.oldPublicKey}</div>
+                </div>
+                <div>
+                  <div className="text-gray-400 text-xs">New public key</div>
+                  <div className="font-mono text-xs break-all">{rotate.result.newPublicKey}</div>
+                </div>
+                <div className="text-gray-300">
+                  {rotate.result.usersNotified} user(s) with configs in this region were told to download again.
+                  Download your own configs for this region again now.
+                </div>
+              </div>
+            )}
+
+            {rotate.phase === "failed" && (
+              <div className="bg-red-500/20 border border-red-500 text-red-400 px-4 py-2 rounded text-sm break-words">{rotate.error}</div>
+            )}
+
+            {(rotate.phase === "done" || rotate.phase === "failed") && (
+              <div className="flex justify-end mt-6 pt-4 border-t border-gray-700">
+                <button onClick={() => setRotate(null)} className="px-4 py-2 text-gray-300 hover:text-white transition">
+                  Close
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}
